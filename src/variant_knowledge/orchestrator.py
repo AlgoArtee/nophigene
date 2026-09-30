@@ -18,7 +18,9 @@ except ImportError:
 from .client import RequestClient
 from .connectors import connector_for
 from .credentials import CredentialResolver, credential_status_for_specs
+from .gene_identity import resolve_gene_identity
 from .imports import SourceImportBundle, filter_import_records_for_query, parse_source_import
+from .literature import normalize_terms
 from .local_articles import (
     LOCAL_ARTICLE_SOURCE_KEY,
     LOCAL_ARTICLE_SOURCE_SPEC,
@@ -259,12 +261,14 @@ def _evidence_snapshot(
                 "source": str(status.get("name", "")),
                 "status": str(status.get("status", "not_assessed")),
                 "assessment_status": (
-                    "assessed" if status.get("status") in {"ok", "imported"} else "not_assessed"
+                    "assessed" if status.get("status") in {"ok", "partial", "imported"} else "not_assessed"
                 ),
                 "retrieved_at": generated_at,
                 "record_count": int(status.get("record_count", 0) or 0),
                 "queried_urls": list(status.get("queried_urls", []) or []),
                 "source_release": release,
+                "query_contexts": list(status.get("query_contexts", []) or []),
+                "truncated": bool(status.get("truncated", False)),
             }
         )
     identity = {
@@ -486,9 +490,9 @@ def _append_local_article_workflow(workflows: tuple[WorkflowSpec, ...]) -> tuple
 def _workflow_status(statuses: list[dict[str, Any]]) -> str:
     if not statuses:
         return "skipped"
-    usable_statuses = {"ok", "imported", "metadata_only"}
+    usable_statuses = {"ok", "partial", "imported", "metadata_only"}
     needs_input_statuses = {"needs_credentials", "needs_export", "needs_folder"}
-    warning_statuses = {"failed", "skipped"}
+    warning_statuses = {"partial", "failed", "skipped"}
     has_usable = any(status.get("status") in usable_statuses for status in statuses)
     has_needs_input = any(status.get("status") in needs_input_statuses for status in statuses)
     has_warning = any(status.get("status") in warning_statuses for status in statuses)
@@ -546,7 +550,7 @@ def _workflow_summary(
         for status_row in provider_statuses
     )
     failures = sum(status_row.get("status") == "failed" for status_row in provider_statuses)
-    usable = sum(status_row.get("status") in {"ok", "imported", "metadata_only"} for status_row in provider_statuses)
+    usable = sum(status_row.get("status") in {"ok", "partial", "imported", "metadata_only"} for status_row in provider_statuses)
     parts = [
         f"{workflow.label} queried {source_count} selected source(s)",
         f"with {usable} usable or metadata response(s)",
@@ -648,13 +652,22 @@ def build_dynamic_knowledge_base(
     article_pdf_recursive: bool = True,
     max_article_pdfs: int = 100,
     gene_aliases: list[str] | tuple[str, ...] | None = None,
+    phenotype_terms: list[str] | tuple[str, ...] | None = None,
+    literature_rsids: list[str] | tuple[str, ...] | None = None,
+    consent_payload_sha256: str = "",
     output_dir: str | Path | None = None,
     cache_dir: str | Path | None = None,
     request_client: RequestClient | None = None,
     generated_at: str | None = None,
 ) -> dict[str, Any]:
     """Build a dynamic variant knowledge-base payload and optionally write it."""
-    normalized_gene = _clean_text(gene).upper()
+    submitted_gene = _clean_text(gene).upper()
+    gene_identity = resolve_gene_identity(submitted_gene)
+    normalized_gene = str(gene_identity.get("approved_symbol") or submitted_gene).upper()
+    resolved_aliases = normalize_terms(
+        [*list(gene_identity.get("aliases") or []), *list(gene_aliases or [])]
+    )
+    normalized_phenotypes = normalize_terms(phenotype_terms or [])
     # Do not label an undeclared VCF as hg19. Source calls may still return
     # research metadata, but schema-v2 clinical support will block unknown
     # assemblies rather than treating an implicit default as validation.
@@ -673,6 +686,12 @@ def build_dynamic_knowledge_base(
         gene=normalized_gene,
         region=region,
         genome_build=normalized_build,
+        gene_full_name=str(gene_identity.get("full_name") or ""),
+        gene_aliases=resolved_aliases,
+        phenotype_terms=normalized_phenotypes,
+        disclosed_literature_rsids=(
+            tuple(normalize_terms(literature_rsids)) if literature_rsids is not None else None
+        ),
         variants=variants_from_dataframe(variants, genome_build=normalized_build),
         epigenetic_loci=epigenetic_loci_from_dataframe(manifest_subset),
     )
@@ -726,7 +745,7 @@ def build_dynamic_knowledge_base(
         local_article_evidence = extract_local_article_evidence(
             gene=normalized_gene,
             pdf_folder=article_pdf_folder,
-            gene_aliases=gene_aliases,
+            gene_aliases=resolved_aliases,
             recursive=article_pdf_recursive,
             max_pdfs=max_article_pdfs,
             generated_at=timestamp,
@@ -757,6 +776,7 @@ def build_dynamic_knowledge_base(
         "schema_version": "2.0",
         "database_name": f"NophiGene Dynamic {normalized_gene} Variant Knowledge Base",
         "gene_name": normalized_gene,
+        "gene_identity": gene_identity,
         "region": region,
         "region_parsed": _parse_region(region),
         "genome_build": normalized_build,
@@ -786,6 +806,16 @@ def build_dynamic_knowledge_base(
             "credential_statuses": credential_status_for_specs(list_source_specs(), credentials),
             "variant_count": len(query.variants),
             "epigenetic_locus_count": len(query.epigenetic_loci),
+            "gene_aliases": list(query.gene_aliases),
+            "gene_full_name": query.gene_full_name,
+            "phenotype_terms": list(query.phenotype_terms),
+            "disclosed_literature_rsids": list(query.literature_rsids),
+            "consent_payload_sha256": _clean_text(consent_payload_sha256),
+            "query_contexts": {
+                status.get("source_key", ""): list(status.get("query_contexts", []) or [])
+                for status in provider_statuses
+                if status.get("query_contexts")
+            },
             "cache_dir": str(cache_dir) if cache_dir else "",
             "source_imports": [
                 bundle.to_provenance()

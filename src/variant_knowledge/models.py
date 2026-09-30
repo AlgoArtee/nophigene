@@ -140,6 +140,10 @@ class KnowledgeQuery:
     gene: str
     region: str
     genome_build: str
+    gene_full_name: str = ""
+    gene_aliases: tuple[str, ...] = ()
+    phenotype_terms: tuple[str, ...] = ()
+    disclosed_literature_rsids: tuple[str, ...] | None = None
     variants: tuple[QueryVariant, ...] = ()
     epigenetic_loci: tuple[EpigeneticLocus, ...] = ()
 
@@ -153,6 +157,12 @@ class KnowledgeQuery:
                 seen.add(rsid.lower())
                 ordered.append(rsid)
         return ordered
+
+    @property
+    def literature_rsids(self) -> list[str]:
+        if self.disclosed_literature_rsids is not None:
+            return list(self.disclosed_literature_rsids)
+        return self.rsids
 
 
 @dataclass
@@ -169,6 +179,8 @@ class SourceResult:
     elapsed_ms: int | None = None
     error_code: str = ""
     remediation: str = ""
+    query_contexts: list[dict[str, Any]] = field(default_factory=list)
+    truncated: bool = False
 
     def to_status(self, spec: SourceSpec) -> dict[str, Any]:
         return {
@@ -187,6 +199,8 @@ class SourceResult:
             "elapsed_ms": self.elapsed_ms,
             "error_code": self.error_code,
             "remediation": self.remediation,
+            "query_contexts": list(self.query_contexts),
+            "truncated": bool(self.truncated),
             "license_note": spec.license_note,
             "homepage": spec.homepage,
         }

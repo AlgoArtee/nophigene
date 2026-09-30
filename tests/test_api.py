@@ -136,6 +136,55 @@ def test_v2_exposes_schema_three_and_enforces_batch_limit(tmp_path: Path) -> Non
         assert persisted.genes == ["DRD4"]
 
 
+def test_v2_prospective_evidence_preview_requires_matching_digest_and_per_source_consent(tmp_path: Path) -> None:
+    store = ProfileStore(tmp_path / "profiles.json")
+    manager = JobManager(jobs_root=tmp_path / "jobs", profile_store=store)
+    engine = create_database_engine(test_url="sqlite+pysqlite:///:memory:")
+    ensure_schema(engine)
+    app = Flask(__name__)
+    app.config.update(
+        TESTING=True,
+        NOPHIGENE_PROFILE_STORE=store,
+        NOPHIGENE_JOB_MANAGER=manager,
+        NOPHIGENE_DATABASE_ENGINE=engine,
+    )
+    app.register_blueprint(api_v2)
+    client = app.test_client()
+    request_payload = {
+        "operation": "resolve_regions",
+        "gene": "SLC27A3",
+        "source_set": ["pubmed", "europe_pmc"],
+        "sample_context": {"phenotype_terms": ["asthma"]},
+        "observed_rsids": ["rs123"],
+    }
+
+    preview_response = client.post("/api/v2/evidence/payload-preview", json=request_payload)
+    assert preview_response.status_code == 200
+    preview = preview_response.get_json()
+    assert preview["sources"] == ["pubmed", "europe_pmc"]
+    assert preview["genes"][0]["gene"]["approved_symbol"] == "SLC27A3"
+    assert preview["genes"][0]["phenotype_terms"] == ["asthma"]
+    assert preview["genes"][0]["rsids"] == ["rs123"]
+
+    missing_consent = client.post("/api/v2/runs", json=request_payload)
+    assert missing_consent.status_code == 422
+    assert missing_consent.get_json()["error"]["code"] == "external_consent_required"
+
+    consented = {
+        **request_payload,
+        "external_consents": {"pubmed": True, "europe_pmc": True},
+    }
+    stale = client.post("/api/v2/runs", json={**consented, "payload_sha256": "0" * 64})
+    assert stale.status_code == 409
+    assert stale.get_json()["error"]["code"] == "payload_preview_confirmation_required"
+
+    submitted = client.post(
+        "/api/v2/runs",
+        json={**consented, "payload_sha256": preview["payload_sha256"]},
+    )
+    assert submitted.status_code == 202
+
+
 def test_personal_statistics_uses_latest_standard_run_and_deduplicates_overlapping_windows(tmp_path: Path) -> None:
     store = ProfileStore(tmp_path / "profiles.json")
     manager = JobManager(jobs_root=tmp_path / "jobs", profile_store=store)

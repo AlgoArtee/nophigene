@@ -2,7 +2,7 @@
   {% if rows %}
   {% set columns = rows[0].keys() | list %}
   <div class="table-shell"><table><thead><tr>{% for column in columns[:10] %}<th scope="col">{{ column | replace('_',' ') | title }}</th>{% endfor %}</tr></thead>
-  <tbody>{% for row in rows[:20] %}<tr>{% for column in columns[:10] %}<td>{% set value = row[column] %}{% if value is mapping or (value is sequence and value is not string) %}<code>{{ value | tojson }}</code>{% else %}{{ value }}{% endif %}</td>{% endfor %}</tr>{% endfor %}</tbody></table></div>
+  <tbody>{% for row in rows[:20] %}<tr>{% for column in columns[:10] %}<td>{% set value = row.get(column) %}{% if value is none %}—{% elif value is mapping or (value is sequence and value is not string) %}<code>{{ value | tojson }}</code>{% else %}{{ value }}{% endif %}</td>{% endfor %}</tr>{% endfor %}</tbody></table></div>
   {% else %}<p class="empty">No eligible records are available for this section.</p>{% endif %}
 {%- endmacro %}
 
@@ -10,7 +10,7 @@
   {% if rows %}
   {% set columns = rows[0].keys() | list %}
   <div class="table-shell"><table><thead><tr>{% for column in columns[:10] %}<th scope="col">{{ column | replace('_',' ') | title }}</th>{% endfor %}</tr></thead>
-  <tbody>{% for row in rows %}<tr>{% for column in columns[:10] %}<td>{% set value = row[column] %}{% if value is mapping or (value is sequence and value is not string) %}<code>{{ value | tojson }}</code>{% else %}{{ value }}{% endif %}</td>{% endfor %}</tr>{% endfor %}</tbody></table></div>
+  <tbody>{% for row in rows %}<tr>{% for column in columns[:10] %}<td>{% set value = row.get(column) %}{% if value is none %}—{% elif value is mapping or (value is sequence and value is not string) %}<code>{{ value | tojson }}</code>{% else %}{{ value }}{% endif %}</td>{% endfor %}</tr>{% endfor %}</tbody></table></div>
   {% else %}<p class="empty">No eligible records are available for this section.</p>{% endif %}
 {%- endmacro %}
 
@@ -67,6 +67,7 @@
       <article><span>Source failures</span><strong>{{ result.summary.evidence_coverage.failed_source_count }}</strong></article>
     </div>
     {% if result.summary.missing_context %}<div class="message warning">Medical or model applicability may be limited because context is missing: {{ result.summary.missing_context | join(', ') }}. Descriptive statistics remain available.</div>{% endif %}
+    {% if result.run_details.warnings %}<div class="message warning"><strong>Run notices</strong><ul>{% for warning in result.run_details.warnings %}<li>{{ warning }}</li>{% endfor %}</ul></div>{% endif %}
   </section>
   <section class="result-panel" id="result-panel-objective_data" role="tabpanel" aria-labelledby="result-tab-objective_data" data-result-panel="objective_data" hidden><h3>Objective Data</h3><p>QC-passing non-reference calls and measurements; complete rows remain in exports.</p><h4>Variants</h4>{{ render_table(result.sections.objective_data.variants) }}<h4>Methylation</h4>{{ render_table(result.sections.objective_data.methylation) }}</section>
   {% set statistics = result.sections.statistics %}
@@ -119,7 +120,12 @@
       <div class="literature-pagination"><button type="button" class="quiet" data-literature-previous>Previous</button><span data-literature-page></span><button type="button" class="quiet" data-literature-next>Next</button></div>
       <script type="application/json" data-literature-data>{{ literature_findings | tojson }}</script>
     </div>
-    {% else %}<p class="empty">No gene-related publication records were available to this run.</p>{% endif %}
+    {% else %}
+      {% if literature.status == 'not_assessed' %}<div class="message neutral">No live literature search was performed for this run. <button type="button" class="secondary" data-task-target="run">Review and run a PubMed + Europe PMC search</button></div>
+      {% elif literature.status == 'source_failed' %}<div class="message error">The selected literature providers could not be assessed. Review the failed-source details and retry the search.</div>
+      {% elif literature.status == 'assessed_absence' %}<div class="message neutral">PubMed and/or Europe PMC were searched successfully, but no eligible gene-related records were returned within the bounded query.</div>
+      {% else %}<div class="message warning">The literature search completed only partially and returned no eligible records.</div>{% endif %}
+    {% endif %}
     <details class="statistics-details"><summary>Coverage and ranking details</summary><ul>{% for limitation in literature.limitations | default([]) %}<li>{{ limitation }}</li>{% endfor %}</ul>{% if literature_ranking.tie_breakers %}<p><strong>Ranking tie-breakers:</strong> {{ literature_ranking.tie_breakers | join('; ') }}.</p>{% endif %}</details>
   </section>
   {% set medical = result.sections.medical %}
@@ -135,7 +141,7 @@
       <article><span>Observed-context matches</span><strong>{{ medical_counts.observed_match_count | default(0, true) }}</strong></article>
       <article><span>Established assertions</span><strong>{{ medical_counts.authoritative_assertion_count | default(medical.records | length, true) }}</strong></article>
     </div>
-    <div class="message warning">{{ medical.disclaimer }}</div>
+    <div class="message warning">{{ medical.disclaimer }} Literature research-context search: <strong>{{ medical.evidence_search_status | default('not_assessed') | replace('_',' ') }}</strong>.</div>
 
     <div class="medical-layer-heading"><span class="evidence-badge research">Research context</span><h4>1. Gene-level medical and pathology overview</h4></div>
     {% if gene_medical.gene_summary or gene_medical.clinical_context %}

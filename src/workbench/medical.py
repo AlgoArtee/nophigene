@@ -640,7 +640,7 @@ def _medical_source_states(statuses: list[dict[str, Any]]) -> tuple[list[dict[st
             "record_count": _safe_int(raw.get("record_count")),
             "snapshot_date": _clean(raw.get("retrieved_at") or raw.get("snapshot_date")),
         }
-        if state in {"ok", "empty", "assessed", "imported"}:
+        if state in {"ok", "partial", "empty", "assessed", "imported"}:
             assessed.append(item)
         elif state in {"failed", "error", "timeout"}:
             failed.append(item)
@@ -754,6 +754,7 @@ def build_medical_context(
     return {
         "status": established_status,
         "context_status": context_status,
+        "evidence_search_status": _clean(literature.get("status") or "not_assessed"),
         "scope": "queried_gene",
         "selection_policy": "all_gene_context_observed_matches_first",
         "counts": counts,

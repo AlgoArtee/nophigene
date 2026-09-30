@@ -508,6 +508,7 @@ def _annotation_coverage(frame: pd.DataFrame) -> list[dict[str, Any]]:
                 {
                     "annotation": label,
                     "available": False,
+                    "columns": [],
                     "annotated_count": None,
                     "percentage": None,
                     "explanation": "No supported source column is available.",

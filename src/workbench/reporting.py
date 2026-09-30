@@ -330,7 +330,7 @@ def _literature_and_medical(
         }
         for item in statuses
     ]
-    assessed_states = [item for item in compact_states if item["status"].casefold() in {"ok", "empty", "assessed", "imported"}]
+    assessed_states = [item for item in compact_states if item["status"].casefold() in {"ok", "partial", "empty", "assessed", "imported"}]
     failed_states = [item for item in compact_states if item["status"].casefold() in {"failed", "error", "timeout"}]
     not_assessed_states = [
         item
@@ -367,9 +367,54 @@ def _literature_and_medical(
         limitations.append("Unavailable or failed literature sources: " + ", ".join(failed_source_names) + ".")
     if unavailable_source_names:
         limitations.append("Literature sources not assessed in this run: " + ", ".join(unavailable_source_names) + ".")
+    partial_source_names = sorted(
+        {
+            _text(item.get("source_key") or item.get("source"))
+            for item in statuses
+            if _text(item.get("status")).casefold() == "partial"
+            and _text(item.get("source_key") or item.get("source")).casefold().replace(" ", "_") in LITERATURE_SOURCE_KEYS
+        }
+    )
+    if partial_source_names:
+        limitations.append("Some literature query branches failed while other results were retained: " + ", ".join(partial_source_names) + ".")
+    literature_states = [
+        item
+        for item in compact_states
+        if item["source_key"].casefold().replace(" ", "_") in LITERATURE_SOURCE_KEYS
+    ]
+    literature_checked = [
+        item for item in literature_states if item["status"].casefold() in {"ok", "partial", "empty", "assessed", "imported"}
+    ]
+    literature_failed = [
+        item for item in literature_states if item["status"].casefold() in {"failed", "error", "timeout"}
+    ]
+    literature_partial = [item for item in literature_states if item["status"].casefold() == "partial"]
+    literature_truncated = any(
+        bool(item.get("truncated"))
+        for item in statuses
+        if _text(item.get("source_key") or item.get("source")).casefold().replace(" ", "_") in LITERATURE_SOURCE_KEYS
+    )
+    if literature_candidates and (literature_failed or literature_partial):
+        literature_status = "partial"
+    elif literature_candidates:
+        literature_status = "assessed"
+    elif literature_checked and literature_failed:
+        literature_status = "partial"
+    elif literature_checked:
+        literature_status = "assessed_absence"
+    elif literature_failed:
+        literature_status = "source_failed"
+    else:
+        literature_status = "not_assessed"
+    if literature_status == "not_assessed":
+        limitations.append("No live literature search was performed for this run.")
+    elif literature_status == "assessed_absence":
+        limitations.append("The selected literature providers were searched but returned no eligible records.")
+    if literature_truncated:
+        limitations.append("At least one query branch had more matches than the bounded retrieval limit; results are non-exhaustive.")
     return (
         {
-            "status": "assessed" if literature_candidates else "not_assessed",
+            "status": literature_status,
             "coverage_scope": "all_available_gene_related_evidence",
             "candidate_limit": len(publications),
             "detailed_review_limit": len(findings),
@@ -392,7 +437,15 @@ def _literature_and_medical(
             "priority_category_counts": priority_category_counts,
             "preprints": [record for record in findings if record.get("preprint")],
             "preprints_separated": True,
-            "available_records_complete": True,
+            "available_records_complete": not literature_truncated and literature_status not in {"partial", "source_failed"},
+            "checked_sources": literature_checked,
+            "failed_sources": literature_failed,
+            "query_contexts": {
+                _text(item.get("source_key") or item.get("source")): list(item.get("query_contexts", []) or [])
+                for item in statuses
+                if item.get("query_contexts")
+                and _text(item.get("source_key") or item.get("source")).casefold().replace(" ", "_") in LITERATURE_SOURCE_KEYS
+            },
             "ranking_policy": {
                 "method": "deterministic_evidence_priority",
                 "tiers": priority_category_counts,
@@ -841,6 +894,14 @@ def render_evidence_first_html(report: dict[str, Any]) -> str:
         for key, label in tab_specs
     )
     missing_context = ", ".join(summary.get("missing_context", [])) or "none"
+    warning_items = report.get("run_details", {}).get("warnings") or []
+    warnings_html = (
+        '<div class="notice"><strong>Run notices</strong><ul>'
+        + "".join(f"<li>{html.escape(str(item))}</li>" for item in warning_items)
+        + "</ul></div>"
+        if warning_items
+        else ""
+    )
     summary_panel = f"""
       <section id="panel-summary" class="panel active" role="tabpanel" aria-labelledby="tab-summary">
         <h2>Run validity and measured findings</h2>
@@ -851,6 +912,7 @@ def render_evidence_first_html(report: dict[str, Any]) -> str:
           <article><span>Source failures</span><strong>{summary['evidence_coverage']['failed_source_count']}</strong></article>
         </div>
         <p><strong>Context unavailable:</strong> {html.escape(missing_context)}. Medical applicability or external model eligibility may remain unassessed; descriptive statistics are still calculated from the observed rows.</p>
+        {warnings_html}
         <p class="notice">Research-use-only workbench. Measured observations, statistics, established medical evidence, and predictions are intentionally separated.</p>
       </section>
     """
@@ -938,13 +1000,22 @@ def render_evidence_first_html(report: dict[str, Any]) -> str:
     literature_limitations = "".join(
         f"<li>{html.escape(_text(item))}</li>" for item in literature.get("limitations", [])
     )
+    literature_empty_messages = {
+        "not_assessed": "No live literature search was performed for this run. Return to Run to review and consent to PubMed and Europe PMC.",
+        "source_failed": "The selected literature providers could not be assessed. Review failed-source details and retry.",
+        "assessed_absence": "The selected literature providers were searched successfully but returned no eligible gene-related records within the bounded query.",
+        "partial": "The literature search completed only partially and returned no eligible records.",
+    }
+    literature_table = _table(literature_rows, limit=None) if literature_rows else (
+        f'<p class="notice">{html.escape(literature_empty_messages.get(_text(literature.get("status")), "No eligible literature records were returned."))}</p>'
+    )
     literature_panel = f"""
       <section id="panel-literature" class="panel" role="tabpanel" aria-labelledby="tab-literature" hidden>
         <h2>Scientific Literature</h2>
         <p>All gene-related evidence available to this run is shown below in ranked order. This is not an exhaustive internet-wide search.</p>
         {_metric_cards((('Distinct findings', literature.get('finding_count', len(literature_findings))), ('Publications', literature.get('publication_count', literature.get('candidate_count', 0))), ('Sources', literature.get('source_count', 'not recorded')), ('Preprint findings', len(literature.get('preprints', [])))))}
         <p class="notice">{html.escape(_text(ranking_policy.get('disclaimer')))} Clinically interesting literature remains separate from authoritative Medical Information.</p>
-        {_table(literature_rows, limit=None)}
+        {literature_table}
         <details><summary><strong>Coverage and ranking details</strong></summary><ul>{literature_limitations}</ul><p><strong>Ranking tie-breakers:</strong> {html.escape('; '.join(ranking_policy.get('tie_breakers', [])))}.</p></details>
       </section>
     """
@@ -1052,7 +1123,7 @@ def render_evidence_first_html(report: dict[str, Any]) -> str:
         <h2>Medical Information</h2>
         <p>Queried-gene research context is ranked with this person's observed variant or methylation matches first. Research associations remain separate from authoritative assertions.</p>
         {_metric_cards((('Investigated conditions', medical_counts.get('investigated_condition_count', len(investigated_conditions))), ('Cohort studies', medical_counts.get('cohort_study_count', len(cohort_studies))), ('Variant contexts', medical_counts.get('variant_context_count', len(variant_context))), ('Observed-context matches', medical_counts.get('observed_match_count', 0)), ('Established assertions', medical_counts.get('authoritative_assertion_count', len(authoritative_records))))) }
-        <p class="notice">{html.escape(_text(medical.get('disclaimer')))}</p>
+        <p class="notice">{html.escape(_text(medical.get('disclaimer')))} Literature research-context search: <strong>{html.escape(_text(medical.get('evidence_search_status') or 'not_assessed').replace('_', ' '))}</strong>.</p>
         <h3>1. Gene-level medical and pathology overview</h3>{''.join(gene_overview_parts) or '<p class="empty">No gene-level context was available.</p>'}
         <h3>2. Investigated conditions and phenotypes</h3>{_table(condition_rows, limit=None)}
         <h3>3. Cohort and study parameters</h3>{_table(cohort_rows, limit=None)}

@@ -15,11 +15,87 @@ from src.variant_knowledge.local_articles import (
     LOCAL_ARTICLE_WORKFLOW_KEY,
     extract_local_article_evidence,
 )
+from src.variant_knowledge.gene_identity import resolve_gene_identity
+from src.variant_knowledge.literature import build_literature_payload_preview, literature_query_plan
 from src.variant_knowledge.merger import merge_dynamic_knowledge_base
 from src.variant_knowledge.models import KnowledgeQuery, QueryVariant
 from src.variant_knowledge.orchestrator import build_dynamic_knowledge_base
 from src.variant_knowledge.registry import RESOURCES_PATH, get_source_spec, list_source_cards, list_source_specs
 from src.variant_knowledge.workflows import CORE_SAFETY_WORKFLOW_KEYS, list_workflow_specs
+from src.workbench.reporting import build_canonical_report
+
+
+SLC27A3_PUBMED_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<PubmedArticleSet>
+  <PubmedArticle>
+    <MedlineCitation><PMID>41291285</PMID><Article>
+      <Journal><JournalIssue><PubDate><Year>2026</Year></PubDate></JournalIssue><Title>Journal of Human Genetics</Title></Journal>
+      <ArticleTitle>Loss-of-function variant of SLC27A3 causes mitochondrial dysfunction and a metabolic neurodevelopmental disorder via impaired fatty acid transport</ArticleTitle>
+      <Abstract><AbstractText>SLC27A3 loss of function impaired fatty acid transport and caused mitochondrial dysfunction in affected individuals.</AbstractText></Abstract>
+      <AuthorList><Author><ForeName>Example</ForeName><LastName>Author</LastName></Author></AuthorList>
+      <PublicationTypeList><PublicationType>Journal Article</PublicationType></PublicationTypeList>
+    </Article></MedlineCitation>
+    <PubmedData><ArticleIdList><ArticleId IdType="pubmed">41291285</ArticleId><ArticleId IdType="doi">10.1038/s10038-025-01435-w</ArticleId></ArticleIdList></PubmedData>
+  </PubmedArticle>
+  <PubmedArticle>
+    <MedlineCitation><PMID>42580338</PMID><Article>
+      <Journal><JournalIssue><PubDate><Year>2026</Year></PubDate></JournalIssue><Title>Cell</Title></Journal>
+      <ArticleTitle>Trans-regulatory gene mapping prioritizes disease drivers in asthma</ArticleTitle>
+      <Abstract><AbstractText Label="SUMMARY">A large asthma study prioritized SLC27A3 among trans-regulatory disease drivers in asthma cohorts.</AbstractText></Abstract>
+      <AuthorList><Author><ForeName>Asthma</ForeName><LastName>Consortium</LastName></Author></AuthorList>
+      <PublicationTypeList><PublicationType>Journal Article</PublicationType></PublicationTypeList>
+    </Article></MedlineCitation>
+    <PubmedData><ArticleIdList><ArticleId IdType="pubmed">42580338</ArticleId><ArticleId IdType="doi">10.1016/j.cell.2026.07.034</ArticleId></ArticleIdList></PubmedData>
+  </PubmedArticle>
+</PubmedArticleSet>"""
+
+
+class RecordingSlc27a3LiteratureClient:
+    """Official-provider fixture covering the two SLC27A3 regression papers."""
+
+    def __init__(self, *, fail_pubmed_recent: bool = False) -> None:
+        self.fail_pubmed_recent = fail_pubmed_recent
+        self.calls: list[dict[str, object]] = []
+
+    def get_json(self, url, *, params=None, headers=None, rate_limit_per_second=None, timeout=None):
+        params = dict(params or {})
+        self.calls.append({"method": "json", "url": str(url), "params": params})
+        if "esearch.fcgi" in str(url):
+            if self.fail_pubmed_recent and params.get("sort") == "pub date":
+                raise KnowledgeRequestError("recent branch timed out")
+            ids = ["42580338"] if "asthma" in str(params.get("term", "")).casefold() else ["41291285", "42580338"]
+            return {"esearchresult": {"count": str(len(ids)), "idlist": ids}}
+        if "europepmc" in str(url):
+            asthma_only = "asthma" in str(params.get("query", "")).casefold()
+            rows = [
+                {
+                    "id": "41291285", "source": "MED", "pmid": "41291285",
+                    "doi": "10.1038/s10038-025-01435-w", "pubYear": "2026",
+                    "title": "Loss-of-function variant of SLC27A3 causes mitochondrial dysfunction and a metabolic neurodevelopmental disorder via impaired fatty acid transport",
+                    "abstractText": "SLC27A3 loss of function impaired fatty acid transport and caused mitochondrial dysfunction in affected individuals.",
+                    "journalTitle": "Journal of Human Genetics", "authorString": "Example Author",
+                    "pubTypeList": {"pubType": ["Journal Article"]},
+                },
+                {
+                    "id": "42580338", "source": "MED", "pmid": "42580338",
+                    "doi": "10.1016/j.cell.2026.07.034", "pubYear": "2026",
+                    "title": "Trans-regulatory gene mapping prioritizes disease drivers in asthma",
+                    "abstractText": "A large asthma study prioritized SLC27A3 among trans-regulatory disease drivers in asthma cohorts.",
+                    "journalTitle": "Cell", "authorString": "Asthma Consortium",
+                    "pubTypeList": {"pubType": ["Journal Article"]},
+                },
+            ]
+            if asthma_only:
+                rows = rows[1:]
+            return {"hitCount": len(rows), "resultList": {"result": rows}}
+        raise AssertionError(f"Unexpected fake GET URL: {url}")
+
+    def get_text(self, url, *, params=None, headers=None, rate_limit_per_second=None, timeout=None):
+        self.calls.append({"method": "text", "url": str(url), "params": dict(params or {})})
+        return SLC27A3_PUBMED_XML
+
+    def post_json(self, url, *, json_payload=None, headers=None, rate_limit_per_second=None):
+        raise AssertionError(f"Unexpected fake POST URL: {url}")
 
 
 class FakeClient:
@@ -1961,6 +2037,124 @@ def test_request_client_ssl_errors_are_redacted_and_actionable():
     assert "TOKEN" not in message
     assert "api_key=[redacted]" in message
     assert "token=[redacted]" in message
+
+
+def test_hgnc_identity_and_query_plan_cover_gene_phenotype_recent_and_batched_rsids():
+    identity = resolve_gene_identity("SLC27A3")
+    assert identity["approved_symbol"] == "SLC27A3"
+    assert identity["full_name"] == "solute carrier family 27 member 3"
+    assert {"FATP3", "ACSVL3"}.issubset(set(identity["aliases"]))
+
+    query = KnowledgeQuery(
+        gene=identity["approved_symbol"],
+        gene_full_name=identity["full_name"],
+        gene_aliases=tuple(identity["aliases"]),
+        phenotype_terms=("asthma",),
+        region="1:1-10",
+        genome_build="hg19",
+        variants=tuple(QueryVariant(chrom="1", pos=index, rsid=f"rs{index}") for index in range(1, 13)),
+    )
+    branches = literature_query_plan(query, "pubmed")
+    assert [branch["key"] for branch in branches] == [
+        "gene_relevance", "gene_recent", "gene_phenotype", "gene_variants_1", "gene_variants_2"
+    ]
+    assert all(branch["limit"] == 25 for branch in branches)
+    assert '"SLC27A3"[Title/Abstract]' in branches[0]["query"]
+    assert '"asthma"[Title/Abstract]' in branches[2]["query"]
+    assert len(branches[3]["rsids"]) == 10
+    assert len(branches[4]["rsids"]) == 2
+
+
+def test_literature_payload_preview_is_deterministic_and_changes_with_phenotype():
+    first = build_literature_payload_preview(gene="SLC27A3", phenotype_terms=["asthma"], rsids=["rs123"])
+    second = build_literature_payload_preview(gene="SLC27A3", phenotype_terms=["asthma"], rsids=["rs123"])
+    changed = build_literature_payload_preview(gene="SLC27A3", phenotype_terms=["eczema"], rsids=["rs123"])
+    assert first == second
+    assert first["payload_sha256"] != changed["payload_sha256"]
+    assert first["providers"] == ["pubmed", "europe_pmc"]
+
+
+def test_pubmed_connector_retrieves_rich_slc27a3_records_without_false_variant_stamping():
+    identity = resolve_gene_identity("SLC27A3")
+    query = KnowledgeQuery(
+        gene="SLC27A3",
+        gene_full_name=identity["full_name"],
+        gene_aliases=tuple(identity["aliases"]),
+        phenotype_terms=("asthma",),
+        region="1:1-10",
+        genome_build="hg19",
+        variants=(QueryVariant(chrom="1", pos=1, rsid="rs999"),),
+    )
+    client = RecordingSlc27a3LiteratureClient()
+    connector = connector_for(get_source_spec("pubmed"), client, ResolvedCredential("pubmed"))
+
+    result = connector.query(query)
+
+    assert result.status == "ok"
+    assert {record["pmid"] for record in result.records} == {"41291285", "42580338"}
+    nature = next(record for record in result.records if record["pmid"] == "41291285")
+    cell = next(record for record in result.records if record["pmid"] == "42580338")
+    assert nature["doi"] == "10.1038/s10038-025-01435-w"
+    assert cell["doi"] == "10.1016/j.cell.2026.07.034"
+    assert cell["phenotype"] == "asthma"
+    assert cell["abstract"]
+    assert all(not record.get("variant") for record in result.records)
+    search_calls = [call for call in client.calls if "esearch.fcgi" in str(call["url"])]
+    assert all(call["params"]["retmax"] == 25 for call in search_calls)
+    assert {call["params"]["sort"] for call in search_calls} == {"relevance", "pub date"}
+
+
+def test_pubmed_connector_keeps_records_when_one_branch_fails():
+    client = RecordingSlc27a3LiteratureClient(fail_pubmed_recent=True)
+    connector = connector_for(get_source_spec("pubmed"), client, ResolvedCredential("pubmed"))
+    result = connector.query(
+        KnowledgeQuery(
+            gene="SLC27A3",
+            phenotype_terms=("asthma",),
+            region="1:1-10",
+            genome_build="hg19",
+        )
+    )
+    assert result.status == "partial"
+    assert {record["pmid"] for record in result.records} == {"41291285", "42580338"}
+    assert any(context["status"] == "failed" for context in result.query_contexts)
+
+
+def test_slc27a3_asthma_dynamic_literature_populates_research_medical_context_only(tmp_path: Path):
+    identity = resolve_gene_identity("SLC27A3")
+    payload = build_dynamic_knowledge_base(
+        gene="SLC27A3",
+        region="1:153745830-153752633",
+        genome_build="hg19",
+        variants=pd.DataFrame(),
+        selected_workflows=["literature_dataset_discovery"],
+        selected_sources=["pubmed", "europe_pmc"],
+        phenotype_terms=["asthma"],
+        literature_rsids=[],
+        output_dir=tmp_path,
+        request_client=RecordingSlc27a3LiteratureClient(),
+        generated_at="2026-08-19T00:00:00Z",
+    )
+    report = build_canonical_report(
+        {
+            "run_id": "slc27a3-literature",
+            "gene": "SLC27A3",
+            "genome_build": "hg19",
+            "region": "1:153745830-153752633",
+            "sample_context": {"phenotype": "asthma", "phenotype_terms": ["asthma"]},
+            "dynamic_knowledge_base": payload,
+            "variants": pd.DataFrame(),
+            "methylation": pd.DataFrame(),
+        }
+    )
+    literature = report["sections"]["literature"]
+    medical = report["sections"]["medical"]
+    assert literature["status"] == "assessed"
+    assert literature["publication_count"] == 2
+    assert {record["pmid"] for record in literature["publications"]} == {"41291285", "42580338"}
+    assert any(item["condition_or_topic"].casefold() == "asthma" for item in medical["investigated_conditions"])
+    assert medical["counts"]["cohort_study_count"] >= 1
+    assert medical["counts"]["authoritative_assertion_count"] == 0
 
 
 def test_clinvar_connector_uses_fielded_gene_query_and_ncbi_params(monkeypatch):

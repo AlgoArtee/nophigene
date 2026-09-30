@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pandas as pd
 
+import src.analysis as analysis
 from src.analysis import (
     annotate_known_variant_ids,
     build_population_insights,
@@ -78,6 +79,35 @@ def test_mt_rnr1_scope_regions_include_low_coordinate_mitochondrial_calls() -> N
     assert scope_regions["gene_only"] == "MT:648-1601"
     assert scope_regions["promoter_only"] == "MT:1-647"
     assert scope_regions["promoter_plus_gene"] == "MT:1-1601"
+
+
+def test_invalid_required_curated_interval_falls_back_without_guessing(monkeypatch) -> None:
+    knowledge_base = load_gene_interpretation_database("SLC27A3")
+    assert knowledge_base is not None
+    knowledge_base = {
+        **knowledge_base,
+        "gene_context": {
+            **knowledge_base["gene_context"],
+            "gene_region": {"start": "not-a-coordinate", "end": 153752633},
+        },
+    }
+    monkeypatch.setattr(analysis, "load_gene_interpretation_database", lambda _gene: knowledge_base)
+
+    prepared = analysis.analyze_prepared_data(
+        variants=analysis._empty_variant_dataframe(),
+        methylation=pd.DataFrame([{"probe_id": "cg-test", "beta": 0.42}]),
+        gene_name="SLC27A3",
+        region="1:153745830-153752633",
+        genome_build="hg19",
+    )
+
+    interpretation = prepared.variant_interpretations
+    assert interpretation["curation_status"] == "required_context_unavailable"
+    assert interpretation["matched_records"] == []
+    assert interpretation["gene_region"]["display"] == "chr1:153,745,830-153,752,633"
+    assert "no coordinates were guessed" in interpretation["curation_issues"][0]
+    assert "no replacement coordinates were inferred" in interpretation["summary"]
+    assert len(prepared.methylation) == 1
 
 
 def test_all_local_interpretation_databases_have_valid_combined_regions() -> None:

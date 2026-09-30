@@ -182,7 +182,38 @@ def normalize_job_request(payload: Any) -> dict[str, Any]:
     sample_context = options.get("sample_context") or {}
     if not isinstance(sample_context, dict):
         raise APIError("invalid_sample_context", "'options.sample_context' must be an object.", 422)
-    normalized_options["sample_context"] = dict(sample_context)
+    normalized_sample_context = dict(sample_context)
+    raw_phenotypes = normalized_sample_context.get("phenotype_terms") or normalized_sample_context.get("phenotype") or []
+    if isinstance(raw_phenotypes, str):
+        raw_phenotypes = re.split(r"[,;\n]+", raw_phenotypes)
+    if not isinstance(raw_phenotypes, list):
+        raise APIError(
+            "invalid_sample_context",
+            "'options.sample_context.phenotype_terms' must be a list or comma-separated string.",
+            422,
+        )
+    phenotype_terms = list(
+        dict.fromkeys(str(item).strip() for item in raw_phenotypes if str(item).strip())
+    )
+    if phenotype_terms:
+        normalized_sample_context["phenotype_terms"] = phenotype_terms
+        normalized_sample_context["phenotype"] = ", ".join(phenotype_terms)
+    normalized_options["sample_context"] = normalized_sample_context
+    normalized_options["evidence_payload_sha256"] = str(
+        options.get("evidence_payload_sha256") or options.get("payload_sha256") or ""
+    ).strip()
+    raw_observed_rsids = options.get("observed_rsids") or []
+    if isinstance(raw_observed_rsids, str):
+        raw_observed_rsids = [item.strip() for item in raw_observed_rsids.split(",") if item.strip()]
+    if not isinstance(raw_observed_rsids, list):
+        raise APIError("invalid_observed_rsids", "'options.observed_rsids' must be a list.", 422)
+    normalized_options["observed_rsids"] = list(
+        dict.fromkeys(
+            str(item).strip()
+            for item in raw_observed_rsids
+            if re.fullmatch(r"rs\d+", str(item).strip(), flags=re.IGNORECASE)
+        )
+    )
     external_consents = options.get("external_consents") or {}
     if not isinstance(external_consents, dict):
         raise APIError("invalid_external_consents", "'options.external_consents' must map source keys to booleans.", 422)
@@ -209,6 +240,8 @@ def normalize_job_request(payload: Any) -> dict[str, Any]:
         normalized_options["knowledge_sources"] = [str(item).strip() for item in raw_sources if str(item).strip()]
     else:
         raise APIError("invalid_knowledge_sources", "'options.knowledge_sources' must be a list or comma-separated string.", 422)
+    if normalized_options["use_dynamic_knowledge_base"] and not normalized_options["knowledge_sources"]:
+        normalized_options["knowledge_sources"] = ["pubmed", "europe_pmc"]
     unsupported_sources = sorted(set(normalized_options["knowledge_sources"]) - set(CORE_SOURCE_KEYS))
     if unsupported_sources:
         raise APIError(
@@ -525,6 +558,14 @@ class WorkflowRunner:
                 manifest_subset=manifest_subset,
                 gene_dir=gene_dir,
                 request_payload=request_payload,
+                phenotype_terms=list(
+                    dict.fromkeys(
+                        [
+                            *list((profile or {}).get("sample_context", {}).get("phenotype_terms") or []),
+                            *list(request_payload["options"].get("sample_context", {}).get("phenotype_terms") or []),
+                        ]
+                    )
+                ),
             )
             dynamic_knowledge_base_path = Path(dynamic_payload["artifact_path"])
             outcome["dynamic_knowledge_base_path"] = str(dynamic_knowledge_base_path)
@@ -565,6 +606,14 @@ class WorkflowRunner:
                 **dict(request_payload["options"].get("sample_context", {})),
             },
             requested_models=request_payload["options"].get("requested_models", []),
+        )
+        outcome["warnings"] = list(
+            dict.fromkeys(
+                [
+                    *outcome["warnings"],
+                    *list(prepared.variant_interpretations.get("curation_issues") or []),
+                ]
+            )
         )
         variants_path = gene_dir / "variants.csv"
         methylation_path = gene_dir / "methylation.csv"
@@ -615,6 +664,7 @@ class WorkflowRunner:
         manifest_subset: pd.DataFrame | None,
         gene_dir: Path,
         request_payload: dict[str, Any],
+        phenotype_terms: list[str],
     ) -> dict[str, Any]:
         output_dir = gene_dir / "dynamic_knowledge_base"
         selected_sources = request_payload["options"].get("knowledge_sources") or []
@@ -642,6 +692,12 @@ class WorkflowRunner:
             article_pdf_folder=request_payload["options"].get("article_pdf_folder") or None,
             article_pdf_recursive=bool(request_payload["options"].get("article_pdf_recursive", True)),
             max_article_pdfs=int(request_payload["options"].get("max_article_pdfs", 100) or 0),
+            phenotype_terms=phenotype_terms,
+            literature_rsids=request_payload["options"].get("observed_rsids", []),
+            consent_payload_sha256=(
+                request_payload["options"].get("evidence_payload_sha256", "")
+                or request_payload["options"].get("disclosed_payload_sha256", "")
+            ),
             output_dir=output_dir,
             cache_dir=gene_dir / ".knowledge_cache",
         )
@@ -706,6 +762,14 @@ class WorkflowRunner:
         dynamic_payload = read_json(Path(dynamic_path), default={}) if dynamic_path else {}
         if not isinstance(dynamic_payload, dict):
             dynamic_payload = {}
+        combined_warnings = list(
+            dict.fromkeys(
+                [
+                    *warnings,
+                    *list(prepared.variant_interpretations.get("curation_issues") or []),
+                ]
+            )
+        )
         return {
             "schema_version": REPORT_SCHEMA_VERSION,
             "gene": gene,
@@ -723,7 +787,7 @@ class WorkflowRunner:
                 "variants": len(prepared.variants),
                 "methylation_probes": len(prepared.methylation),
             },
-            "warnings": list(warnings),
+            "warnings": combined_warnings,
             "variants": prepared.variants,
             "methylation": prepared.methylation,
             "variant_interpretations": prepared.variant_interpretations,
@@ -833,7 +897,14 @@ class WorkflowRunner:
                 "variants": variants,
                 "methylation": methylation,
                 "artifacts": artifacts,
-                "warnings": list(warnings),
+                "warnings": list(
+                    dict.fromkeys(
+                        [
+                            *warnings,
+                            *list(analysis_payload.get("warnings") or []),
+                        ]
+                    )
+                ),
                 "source_provenance": {
                     **dict(analysis_payload.get("source_provenance", {})),
                     "variant_source": variant_source,

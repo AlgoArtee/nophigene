@@ -112,6 +112,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Search the article PDF folder recursively. Defaults to true.",
     )
     parser.add_argument("--max-article-pdfs", type=int, default=100, help="Maximum local PDFs to parse.")
+    parser.add_argument(
+        "--phenotype-term",
+        action="append",
+        default=[],
+        help="Optional phenotype/condition term used for a supplementary gene+phenotype search. Repeat as needed.",
+    )
     parser.add_argument("--cache-dir", default=str(PROJECT_ROOT / ".research-cache" / "variant_knowledge"))
     parser.add_argument("--output-dir", required=True, help="Directory that receives variant_kb.json.")
     return parser.parse_args(argv)
@@ -134,6 +140,7 @@ def main(argv: list[str] | None = None) -> int:
         article_pdf_folder=args.article_pdf_folder,
         article_pdf_recursive=args.article_pdf_recursive,
         max_article_pdfs=args.max_article_pdfs,
+        phenotype_terms=args.phenotype_term,
         output_dir=args.output_dir,
         cache_dir=args.cache_dir,
     )

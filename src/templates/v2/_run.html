@@ -50,10 +50,44 @@
         <label>Analysis focus
           <select name="analysis_scope">{% for item in analysis_scope_options %}<option value="{{ item.key }}"{% if item.selected == 'true' %} selected{% endif %}>{{ item.label }}</option>{% endfor %}</select>
         </label>
+        <fieldset class="sample-context-fieldset">
+          <legend>Sample context <span>(optional)</span></legend>
+          <p class="help">Add the context you know so medical-evidence and model applicability checks can assess this run. Blank fields remain explicitly marked as missing.</p>
+          <div class="sample-context-grid">
+            <label>Tissue<input name="tissue" value="{{ form.tissue }}" placeholder="e.g. whole blood"></label>
+            <label>Assay platform<input name="platform" value="{{ form.platform }}" placeholder="e.g. Illumina MethylationEPIC v1.0"></label>
+            <label>Normalization<input name="normalization" value="{{ form.normalization }}" placeholder="e.g. noob"></label>
+            <label>Ancestry<input name="ancestry" value="{{ form.ancestry }}" placeholder="e.g. European"></label>
+            <label class="sample-context-wide">Phenotype terms<input name="phenotype" value="{{ form.phenotype }}" placeholder="e.g. asthma, treatment response"></label>
+          </div>
+          <p class="help">Separate multiple phenotype terms with commas. Context is stored locally with the run and its report; do not enter direct identifiers.</p>
+        </fieldset>
         <label>Output report<input name="out" value="{{ form.out }}" required></label>
-        <button type="submit"{% if not analysis_unlocked %} disabled{% endif %}>Run evidence-first analysis</button>
+        {% if evidence_preview %}
+        <section class="evidence-consent-preview" aria-labelledby="evidence-consent-title">
+          <span class="evidence-badge research">No request sent yet</span>
+          <h4 id="evidence-consent-title">Review exact literature-search transfer</h4>
+          <p><strong>Gene:</strong> {{ evidence_preview.gene.approved_symbol }}{% if evidence_preview.gene.full_name %} · {{ evidence_preview.gene.full_name }}{% endif %}</p>
+          <p><strong>Aliases:</strong> {{ evidence_preview.gene.aliases | join(', ') or 'none' }}</p>
+          <p><strong>Phenotype terms:</strong> {{ evidence_preview.phenotype_terms | join(', ') or 'none' }}</p>
+          <p><strong>Observed rsIDs:</strong> {{ evidence_preview.rsids | join(', ') or 'none' }}</p>
+          {% for provider in evidence_preview.provider_payloads %}
+          <details class="statistics-details"><summary>{{ provider.provider | replace('_', ' ') | title }} query branches ({{ provider.query_branches | length }})</summary>
+            <ul>{% for branch in provider.query_branches %}<li><strong>{{ branch.purpose }}:</strong> <code>{{ branch.query }}</code> · sort {{ branch.sort }} · limit {{ branch.limit }}</li>{% endfor %}</ul>
+          </details>
+          {% endfor %}
+          <p class="digest">Payload SHA-256: <code>{{ evidence_preview.payload_sha256 }}</code></p>
+          <input type="hidden" name="evidence_payload_sha256" value="{{ evidence_preview.payload_sha256 }}">
+          <label class="consent"><input type="checkbox" name="consent_pubmed" value="1">I reviewed these terms and consent to this run’s PubMed search.</label>
+          <label class="consent"><input type="checkbox" name="consent_europe_pmc" value="1">I reviewed these terms and consent to this run’s Europe PMC search.</label>
+          <button type="submit" name="analysis_action" value="run_with_evidence"{% if not analysis_unlocked %} disabled{% endif %}>Consent and run with literature</button>
+        </section>
+        {% else %}
+        <button type="submit" name="analysis_action" value="review_evidence"{% if not analysis_unlocked %} disabled{% endif %}>Review PubMed + Europe PMC search</button>
+        {% endif %}
+        <button type="submit" name="analysis_action" value="run_without_evidence" class="secondary"{% if not analysis_unlocked %} disabled{% endif %}>Run evidence-first analysis without live literature</button>
       </form>
-      <p class="help">Primary variant QC uses PASS and GQ≥20/DP≥10 when those fields are present. Flagged probes are retained but excluded from primary results.</p>
+      <p class="help">Live literature is per-run opt-in and bounded, not exhaustive. Primary variant QC uses PASS and GQ≥20/DP≥10 when those fields are present. Flagged probes are retained but excluded from primary results.</p>
     </article>
 
     <article class="card model-step-card" data-model-step data-run-id="{{ prediction_run_id }}" data-gene="{{ prediction_gene }}">

@@ -9,6 +9,7 @@ import io
 import shutil
 import uuid
 import os
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +27,7 @@ from .workflow_runner import MAX_GENES_PER_JOB, normalize_job_request
 try:
     from ..bam_extraction import HG38_FASTA
     from ..variant_knowledge.registry import list_source_specs
+    from ..variant_knowledge.literature import build_literature_payload_preview
     from ..workbench.artifacts import ArtifactStore
     from ..workbench.audit import append_audit_event
     from ..workbench.database import get_default_engine, session_scope
@@ -76,6 +78,7 @@ try:
 except ImportError:
     from bam_extraction import HG38_FASTA
     from variant_knowledge.registry import list_source_specs
+    from variant_knowledge.literature import build_literature_payload_preview
     from workbench.artifacts import ArtifactStore
     from workbench.audit import append_audit_event
     from workbench.database import get_default_engine, session_scope
@@ -216,6 +219,7 @@ def index():
             "runs": "/api/v2/runs",
             "personal_statistics": "/api/v2/personal-statistics",
             "evidence_sources": "/api/v2/evidence/sources",
+            "evidence_payload_preview": "/api/v2/evidence/payload-preview",
             "models": "/api/v2/models",
             "model_settings": "/api/v2/model-settings",
             "statistical_datasets": "/api/v2/statistical-datasets",
@@ -230,6 +234,7 @@ def index():
 def openapi_document():
     operations = {
         "/api/v2/runs": {"post": "Submit a one-to-100-gene run", "get": "List runs"},
+        "/api/v2/evidence/payload-preview": {"post": "Preview exact prospective-run evidence disclosure"},
         "/api/v2/runs/{id}": {"get": "Read run state, progress, blockers, and partial status"},
         "/api/v2/runs/{id}/result": {"get": "Read canonical report schema 3.0"},
         "/api/v2/runs/{id}/retry": {"post": "Create an immutable targeted retry"},
@@ -904,6 +909,10 @@ def _v2_job_request(payload: dict[str, Any]) -> dict[str, Any]:
         options["use_dynamic_knowledge_base"] = bool(payload["source_set"])
     if payload.get("external_consents") is not None:
         options["external_consents"] = payload["external_consents"]
+    if payload.get("payload_sha256") is not None:
+        options["evidence_payload_sha256"] = payload["payload_sha256"]
+    if payload.get("observed_rsids") is not None:
+        options["observed_rsids"] = payload["observed_rsids"]
     if payload.get("models") is not None:
         options["requested_models"] = [
             {"model_id": item} if isinstance(item, str) else dict(item)
@@ -921,6 +930,75 @@ def _v2_job_request(payload: dict[str, Any]) -> dict[str, Any]:
             "options": options,
         }
     )
+
+
+def _prospective_evidence_payload_preview(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return a normalized prospective run and its exact static disclosure plan."""
+    normalized = _v2_job_request(payload)
+    options = normalized["options"]
+    sources = list(options.get("knowledge_sources") or [])
+    profile_context: dict[str, Any] = {}
+    if normalized.get("profile_id"):
+        profile_context = dict(_profiles().get(normalized["profile_id"]).get("sample_context") or {})
+    phenotype_terms = list(
+        dict.fromkeys(
+            [
+                *list(profile_context.get("phenotype_terms") or []),
+                *list(options.get("sample_context", {}).get("phenotype_terms") or []),
+            ]
+        )
+    )
+    rsids = list(options.get("observed_rsids") or [])
+    literature_sources = [source for source in sources if source in {"pubmed", "europe_pmc"}]
+    gene_payloads: list[dict[str, Any]] = []
+    for gene in normalized["genes"]:
+        literature_preview = build_literature_payload_preview(
+            gene=gene,
+            phenotype_terms=phenotype_terms,
+            rsids=rsids,
+            providers=literature_sources,
+        )
+        generic_sources = [
+            {
+                "provider": source,
+                "disclosed_terms": {
+                    "approved_symbol": literature_preview["gene"]["approved_symbol"],
+                    "full_name": literature_preview["gene"]["full_name"],
+                    "aliases": list(literature_preview["gene"]["aliases"]),
+                    "phenotype_terms": phenotype_terms,
+                    "rsids": rsids,
+                },
+                "query_branches": [],
+            }
+            for source in sources
+            if source not in {"pubmed", "europe_pmc"}
+        ]
+        gene_payloads.append(
+            {
+                "gene": literature_preview["gene"],
+                "phenotype_terms": phenotype_terms,
+                "rsids": rsids,
+                "provider_payloads": [*literature_preview["provider_payloads"], *generic_sources],
+            }
+        )
+    preview = {
+        "schema_version": "1.0",
+        "sources": sources,
+        "genes": gene_payloads,
+        "limits": {"records_per_branch": 25, "unique_records_per_provider": 100},
+        "non_exhaustive": True,
+    }
+    preview["payload_sha256"] = hashlib.sha256(
+        json.dumps(preview, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
+    return normalized, preview
+
+
+@api_v2.post("/evidence/payload-preview")
+def prospective_evidence_payload_preview():
+    payload = _json_body()
+    _normalized, preview = _prospective_evidence_payload_preview(payload)
+    return jsonify(preview)
 
 
 def _persist_submitted_run(job: dict[str, Any], normalized: dict[str, Any], *, parent_run_id: str = "") -> None:
@@ -952,7 +1030,26 @@ def _persist_submitted_run(job: dict[str, Any], normalized: dict[str, Any], *, p
 
 @api_v2.post("/runs")
 def submit_run():
-    normalized = _v2_job_request(_json_body())
+    payload = _json_body()
+    normalized = _v2_job_request(payload)
+    sources = list(normalized["options"].get("knowledge_sources") or [])
+    if normalized["options"].get("use_dynamic_knowledge_base") and sources:
+        consents = normalized["options"].get("external_consents") or {}
+        imports = normalized["options"].get("knowledge_source_imports") or {}
+        unapproved = [source for source in sources if not consents.get(source) and source not in imports]
+        if unapproved:
+            raise APIError(
+                "external_consent_required",
+                "Consent is missing for: " + ", ".join(sorted(unapproved)),
+                422,
+            )
+        _preview_normalized, preview = _prospective_evidence_payload_preview(payload)
+        if normalized["options"].get("evidence_payload_sha256") != preview["payload_sha256"]:
+            raise APIError(
+                "payload_preview_confirmation_required",
+                "Retrieve and confirm the current exact evidence payload preview before external transfer.",
+                409,
+            )
     job = _jobs().submit(normalized)
     _persist_submitted_run(job, normalized)
     response = jsonify(
@@ -1291,6 +1388,15 @@ def refresh_evidence(run_id: str):
         raise APIError("run_request_missing", "The immutable source request is unavailable.", 500)
     cloned = json.loads(json.dumps(original))
     cloned["source_job_id"] = ""
+    observed_rsids = list(
+        dict.fromkeys(
+            match.group(0)
+            for disclosure in preview.get("payloads", [])
+            for variant in disclosure.get("variants", [])
+            for value in variant.values()
+            for match in re.finditer(r"\brs\d+\b", str(value or ""), flags=re.IGNORECASE)
+        )
+    )
     cloned["options"].update(
         use_dynamic_knowledge_base=True,
         knowledge_sources=sources,
@@ -1298,6 +1404,8 @@ def refresh_evidence(run_id: str):
         knowledge_source_imports={key: str(value) for key, value in imports.items()},
         evidence_refresh_parent=run_id,
         disclosed_payload_sha256=preview["payload_sha256"],
+        evidence_payload_sha256=preview["payload_sha256"],
+        observed_rsids=observed_rsids,
     )
     job = manager.submit(cloned)
     _persist_submitted_run(job, cloned, parent_run_id=run_id)

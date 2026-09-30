@@ -98,6 +98,42 @@ def test_bulk_index_lookup_and_bulk_only_loaders(monkeypatch, tmp_path: Path) ->
     assert knowledge_base["gene_context"]["gene_region"]["start"] == 101
     assert population["database_name"] == "bulk population"
 
+    interpretation = analysis.build_variant_interpretations(
+        analysis._empty_variant_dataframe(),
+        knowledge_base,
+        region="1:1-111",
+    )
+    assert interpretation["curation_status"] == "partial"
+    assert interpretation["promoter_hotspot_region"]["available"] is False
+    assert interpretation["promoter_hotspot_region"]["start"] is None
+    assert "promoter hotspot" in interpretation["curation_issues"][0].lower()
+
+
+def test_actual_slc27a3_bulk_record_runs_without_promoter_hotspot() -> None:
+    analysis.clear_gene_data_bundle_cache()
+    knowledge_base = analysis.load_gene_interpretation_database("SLC27A3")
+
+    assert knowledge_base is not None
+    assert "promoter_hotspot_region" not in knowledge_base["gene_context"]
+    interpretation = analysis.build_variant_interpretations(
+        analysis._empty_variant_dataframe(),
+        knowledge_base,
+        region="1:153745830-153752633",
+    )
+
+    assert interpretation["gene_name"] == "SLC27A3"
+    assert interpretation["curation_status"] == "partial"
+    assert interpretation["promoter_hotspot_region"] == {
+        "available": False,
+        "label": "Promoter hotspot not separately curated",
+        "chrom": "1",
+        "start": None,
+        "end": None,
+        "length_bp": 0,
+        "display": "No separately curated hotspot",
+        "definition": "No separately curated promoter hotspot interval is bundled for SLC27A3.",
+    }
+
 
 def test_curated_bundle_and_loose_files_override_bulk(monkeypatch, tmp_path: Path) -> None:
     _install_bulk_test_data(monkeypatch, tmp_path)

@@ -22,6 +22,7 @@ import os
 import re
 import sys
 import zipfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -381,6 +382,10 @@ def find_gene_manifest_path(gene_name: str, genome_build: str = "hg19") -> Path 
 
 class AnalysisError(RuntimeError):
     """Raised when the DRD4 workflow cannot complete successfully."""
+
+
+class KnowledgeBaseContractError(AnalysisError):
+    """Raised when required curated gene-context metadata is unusable."""
 
 
 @dataclass
@@ -1479,6 +1484,102 @@ def _build_interval_record(label: str, chrom: str, start: int, end: int, definit
         "display": _format_interval(chrom, start, end),
         "definition": definition,
     }
+
+
+def _interval_coordinate(value: Any, *, field_name: str) -> int:
+    """Validate a one-based integer coordinate without rounding or guessing."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a positive integer")
+    if isinstance(value, int):
+        coordinate = value
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+        coordinate = int(value.strip())
+    else:
+        raise ValueError(f"{field_name} must be a positive integer")
+    if coordinate < 1:
+        raise ValueError(f"{field_name} must be a positive integer")
+    return coordinate
+
+
+def _required_context_interval(
+    source: Any,
+    *,
+    field_name: str,
+    gene_name: str,
+    chrom: str,
+    default_label: str,
+) -> dict[str, Any]:
+    """Build a required gene-context interval or raise a recoverable contract error."""
+    if not isinstance(source, Mapping):
+        raise KnowledgeBaseContractError(
+            f"the {gene_name} knowledge base has no valid {field_name} object"
+        )
+    try:
+        start = _interval_coordinate(source.get("start"), field_name=f"{field_name}.start")
+        end = _interval_coordinate(source.get("end"), field_name=f"{field_name}.end")
+    except ValueError as exc:
+        raise KnowledgeBaseContractError(
+            f"the {gene_name} knowledge base has invalid {field_name} coordinates ({exc})"
+        ) from exc
+    if start > end:
+        raise KnowledgeBaseContractError(
+            f"the {gene_name} knowledge base has a reversed {field_name} interval ({start}-{end})"
+        )
+    return _build_interval_record(
+        str(source.get("label") or default_label),
+        chrom,
+        start,
+        end,
+        str(source.get("definition") or ""),
+    )
+
+
+def _optional_hotspot_interval(
+    source: Any,
+    *,
+    gene_name: str,
+    chrom: str,
+) -> tuple[dict[str, Any], str | None]:
+    """Normalize an optional promoter hotspot and explain when it is unavailable."""
+    unavailable = {
+        "available": False,
+        "label": "Promoter hotspot not separately curated",
+        "chrom": chrom,
+        "start": None,
+        "end": None,
+        "length_bp": 0,
+        "display": "No separately curated hotspot",
+        "definition": (
+            f"No separately curated promoter hotspot interval is bundled for {gene_name}."
+        ),
+    }
+    if not isinstance(source, Mapping) or not source:
+        return unavailable, (
+            f"No separately curated promoter hotspot is available for {gene_name}; "
+            "promoter and gene interval analysis remains available."
+        )
+    try:
+        start = _interval_coordinate(source.get("start"), field_name="promoter_hotspot_region.start")
+        end = _interval_coordinate(source.get("end"), field_name="promoter_hotspot_region.end")
+    except ValueError:
+        return unavailable, (
+            f"The curated promoter hotspot for {gene_name} is incomplete or invalid; "
+            "promoter and gene interval analysis remains available."
+        )
+    if start > end:
+        return unavailable, (
+            f"The curated promoter hotspot for {gene_name} is reversed; "
+            "promoter and gene interval analysis remains available."
+        )
+    record = _build_interval_record(
+        str(source.get("label") or "Promoter polymorphism hotspot"),
+        chrom,
+        start,
+        end,
+        str(source.get("definition") or ""),
+    )
+    record["available"] = True
+    return record, None
 
 
 def _build_variant_lookup_keys(row: pd.Series) -> set[str]:
@@ -2778,10 +2879,21 @@ def build_variant_interpretations(
 ) -> dict[str, Any]:
     """Build a structured locus audit for observed VCF calls and decoded sample GT."""
     variants = _ensure_variant_genotype_annotations(variants)
-    variant_records = knowledge_base.get("variant_records", [])
+    raw_variant_records = knowledge_base.get("variant_records", [])
+    variant_records = (
+        [record for record in raw_variant_records if isinstance(record, dict)]
+        if isinstance(raw_variant_records, list)
+        else []
+    )
     gene_context = knowledge_base.get("gene_context", {})
+    if not isinstance(gene_context, Mapping):
+        raise KnowledgeBaseContractError("the knowledge base has no valid gene_context object")
     gene_name = str(gene_context.get("gene_name", DEFAULT_GENE_NAME))
-    chrom = str(gene_context.get("chromosome", "11")).removeprefix("chr")
+    chrom = str(gene_context.get("chromosome") or "").strip().removeprefix("chr")
+    if not chrom:
+        raise KnowledgeBaseContractError(
+            f"the {gene_name} knowledge base has no chromosome for its curated intervals"
+        )
     assembly = str(gene_context.get("assembly", "GRCh37 / hg19"))
     gene_region_source = gene_context.get("gene_region", {})
     promoter_region_source = gene_context.get("promoter_review_region", {})
@@ -2795,27 +2907,34 @@ def build_variant_interpretations(
         int(search_region["end"]),
         "Exact interval used to pull VCF calls from the selected file.",
     )
-    gene_region_record = _build_interval_record(
-        gene_region_source.get("label", f"{gene_name} transcribed interval"),
-        chrom,
-        int(gene_region_source["start"]),
-        int(gene_region_source["end"]),
-        gene_region_source.get("definition", ""),
+    gene_region_record = _required_context_interval(
+        gene_region_source,
+        field_name="gene_region",
+        gene_name=gene_name,
+        chrom=chrom,
+        default_label=f"{gene_name} transcribed interval",
     )
-    promoter_region_record = _build_interval_record(
-        promoter_region_source.get("label", "Operational promoter review window"),
-        chrom,
-        int(promoter_region_source["start"]),
-        int(promoter_region_source["end"]),
-        promoter_region_source.get("definition", ""),
+    promoter_region_record = _required_context_interval(
+        promoter_region_source,
+        field_name="promoter_review_region",
+        gene_name=gene_name,
+        chrom=chrom,
+        default_label="Operational promoter review window",
     )
-    promoter_hotspot_record = _build_interval_record(
-        promoter_hotspot_source.get("label", "Promoter polymorphism hotspot"),
-        chrom,
-        int(promoter_hotspot_source["start"]),
-        int(promoter_hotspot_source["end"]),
-        promoter_hotspot_source.get("definition", ""),
+    promoter_hotspot_record, hotspot_issue = _optional_hotspot_interval(
+        promoter_hotspot_source,
+        gene_name=gene_name,
+        chrom=chrom,
     )
+    curation_issues = [hotspot_issue] if hotspot_issue else []
+    if not isinstance(raw_variant_records, list):
+        curation_issues.append(
+            f"Curated variant records for {gene_name} are malformed and were not applied."
+        )
+    elif len(variant_records) != len(raw_variant_records):
+        curation_issues.append(
+            f"Some malformed curated variant records for {gene_name} were skipped."
+        )
 
     promoter_records = [
         record
@@ -2960,6 +3079,8 @@ def build_variant_interpretations(
         )
 
     return {
+        "curation_status": "partial" if curation_issues else "complete",
+        "curation_issues": curation_issues,
         "summary": summary,
         "matched_records": matched_records,
         "unclassified_variant_count": max(len(variants) - len(matched_records), 0),
@@ -3441,10 +3562,11 @@ def build_generic_variant_interpretations(
             "definition": no_model_region["definition"],
         },
         "promoter_hotspot_region": {
+            "available": False,
             "label": "Promoter hotspot unavailable",
             "chrom": chrom,
-            "start": int(search_region["start"]),
-            "end": int(search_region["start"]),
+            "start": None,
+            "end": None,
             "length_bp": 0,
             "display": "No curated hotspot available",
             "definition": f"No curated promoter hotspot interval is bundled for {gene_name}.",
@@ -5529,6 +5651,7 @@ def run_analysis(
             "population_insights": prepared.population_insights,
             "knowledge_base": prepared.knowledge_base,
             "interpretation": prepared.interpretation,
+            "warnings": list(prepared.variant_interpretations.get("curation_issues") or []),
             "source_provenance": report_provenance,
             "artifacts": report_artifacts,
             "dynamic_knowledge_base": {
@@ -5640,7 +5763,42 @@ def analyze_prepared_data(
     )
     if knowledge_base is not None:
         variants = annotate_known_variant_ids(variants, knowledge_base)
-        variant_interpretations = build_variant_interpretations(variants, knowledge_base, region=region)
+        try:
+            variant_interpretations = build_variant_interpretations(
+                variants,
+                knowledge_base,
+                region=region,
+            )
+        except KnowledgeBaseContractError as exc:
+            warning = (
+                f"Curated interval interpretation was not assessed for {normalized_gene_name}: {exc}. "
+                "Measured variants and methylation were still processed; no coordinates were guessed."
+            )
+            logger.warning("%s", warning)
+            variant_interpretations = build_generic_variant_interpretations(
+                variants,
+                region=region,
+                gene_name=normalized_gene_name,
+            )
+            variant_interpretations.update(
+                {
+                    "curation_status": "required_context_unavailable",
+                    "curation_issues": [warning],
+                    "database_name": (
+                        f"{knowledge_base.get('database_name', f'Local {normalized_gene_name} interpretation database')} "
+                        "(interval context unavailable)"
+                    ),
+                    "summary": (
+                        f"Measured {normalized_gene_name} data were processed inside the selected interval {region}. "
+                        "Curated gene/promoter interval interpretation was not applied because required coordinates "
+                        "were unavailable or invalid; no replacement coordinates were inferred."
+                    ),
+                    "clinical_context": (
+                        f"Bundled {normalized_gene_name} clinical assertions were not applied because their required "
+                        "interval context could not be validated. Observed calls and methylation measurements remain available."
+                    ),
+                }
+            )
         matched_variant_ids = {
             str(record.get("variant", "")).strip()
             for record in variant_interpretations.get("matched_records", [])

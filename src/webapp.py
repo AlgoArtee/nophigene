@@ -58,7 +58,11 @@ try:
     from .human_protein_catalog import FEATURED_HUMAN_PROTEIN_QUERIES, get_human_protein_catalog
     from .variant_knowledge.credentials import credential_status_for_specs
     from .variant_knowledge.merger import load_dynamic_knowledge_base
-    from .variant_knowledge.orchestrator import build_dynamic_knowledge_base
+    from .variant_knowledge.orchestrator import build_dynamic_knowledge_base, variants_from_dataframe
+    from .variant_knowledge.literature import (
+        DEFAULT_LITERATURE_PROVIDERS,
+        build_literature_payload_preview,
+    )
     from .variant_knowledge.registry import LANE_LABELS, list_source_cards, list_source_specs
     from .variant_knowledge.workflows import (
         default_workflow_keys,
@@ -112,7 +116,11 @@ except ImportError:
     from human_protein_catalog import FEATURED_HUMAN_PROTEIN_QUERIES, get_human_protein_catalog
     from variant_knowledge.credentials import credential_status_for_specs
     from variant_knowledge.merger import load_dynamic_knowledge_base
-    from variant_knowledge.orchestrator import build_dynamic_knowledge_base
+    from variant_knowledge.orchestrator import build_dynamic_knowledge_base, variants_from_dataframe
+    from variant_knowledge.literature import (
+        DEFAULT_LITERATURE_PROVIDERS,
+        build_literature_payload_preview,
+    )
     from variant_knowledge.registry import LANE_LABELS, list_source_cards, list_source_specs
     from variant_knowledge.workflows import (
         default_workflow_keys,
@@ -146,6 +154,7 @@ KNOWLEDGE_SOURCE_CREDENTIAL_STORE: dict[str, dict[str, str]] = {}
 VARIANT_RAW_PAGE_SIZE = 25
 GENERAL_ANALYSIS_DATABASE_FILENAME = "general_gene_analysis_database.csv"
 REPORT_HISTORY_SUFFIXES = {".html", ".json", ".csv"}
+SAMPLE_CONTEXT_FORM_FIELDS = ("tissue", "platform", "normalization", "ancestry", "phenotype")
 GENERIC_PROCESSED_GENE_TOKENS = {
     "analysis",
     "catalog",
@@ -1917,7 +1926,57 @@ def _empty_form_state() -> dict[str, str]:
         "manifest_file": "",
         "overwrite_general_database": "",
         "suggested_popstats": popstats_files[0] if popstats_files else "",
+        "tissue": "",
+        "platform": "",
+        "normalization": "",
+        "ancestry": "",
+        "phenotype": "",
     }
+
+
+def _sample_context_from_form(form: dict[str, str]) -> dict[str, Any]:
+    """Build report/model context from the optional RUN form fields."""
+    context = {
+        field: str(form.get(field, "")).strip()
+        for field in SAMPLE_CONTEXT_FORM_FIELDS
+        if str(form.get(field, "")).strip()
+    }
+    phenotype = context.get("phenotype", "")
+    if phenotype:
+        phenotype_terms = list(
+            dict.fromkeys(
+                term.strip()
+                for term in re.split(r"[,;\n]+", phenotype)
+                if term.strip()
+            )
+        )
+        context["phenotype"] = ", ".join(phenotype_terms)
+        context["phenotype_terms"] = phenotype_terms
+    return context
+
+
+def _literature_preview_from_form(
+    form: dict[str, str],
+    *,
+    gene: str,
+    genome_build: str,
+) -> tuple[dict[str, Any], pd.DataFrame]:
+    """Build an exact local disclosure preview without contacting a provider."""
+    variants = load_variants(str(_resolve_user_path(form["vcf"])), form["region"])
+    normalized_variants = variants_from_dataframe(variants, genome_build=genome_build)
+    rsids = [variant.rsid for variant in normalized_variants if variant.rsid]
+    for column in variants.columns:
+        if str(column).casefold() not in {"id", "rsid", "variant_id"}:
+            continue
+        for value in variants[column].tolist():
+            rsids.extend(re.findall(r"\brs\d+\b", str(value or ""), flags=re.IGNORECASE))
+    preview = build_literature_payload_preview(
+        gene=gene,
+        phenotype_terms=_sample_context_from_form(form).get("phenotype_terms", []),
+        rsids=list(dict.fromkeys(rsids)),
+        providers=DEFAULT_LITERATURE_PROVIDERS,
+    )
+    return preview, variants
 
 
 def _empty_preprocess_state(manifest_files: list[str]) -> dict[str, Any]:
@@ -2766,6 +2825,7 @@ def index() -> str:
     knowledge_sources_notice = None
     extraction_error = None
     extraction_notice = None
+    evidence_preview = None
     initial_tab = "overview"
 
     vcf_files = discover_vcf_files()
@@ -3605,101 +3665,183 @@ def index() -> str:
                         "overwrite_general_database": (
                             "1" if request.form.get("overwrite_general_database") else ""
                         ),
+                        **{
+                            field: request.form.get(field, "").strip()
+                            for field in SAMPLE_CONTEXT_FORM_FIELDS
+                        },
                     }
                 )
 
+                analysis_action = request.form.get("analysis_action", "run_without_evidence").strip()
+                run_id = uuid.uuid4().hex
                 try:
-                    run_id = uuid.uuid4().hex
-                    analysis_result = run_analysis(
-                        vcf_path=str(_resolve_user_path(form["vcf"])),
-                        idat_base=str(_resolve_user_path(form["idat"])),
-                        output_path=str(_resolve_user_path(form["out"])),
-                        gene_name=str(preprocess_state.get("gene_name", DEFAULT_GENE_NAME)),
-                        region=form["region"],
-                        analysis_scope=form["analysis_scope"],
-                        # Retain the legacy form value for compatibility, but
-                        # standard statistics never use population sidecars.
-                        popstats_source=None,
-                        manifest_filepath=(
-                            str(_resolve_user_path(form["manifest_file"])) if form["manifest_file"] else None
-                        ),
-                        overwrite_general_database=bool(form["overwrite_general_database"]),
-                        general_database_path=_general_analysis_database_path(),
-                        dynamic_knowledge_base_path=(
-                            _resolve_user_path(str(preprocess_state.get("dynamic_kb_path", "")))
-                            if preprocess_state.get("dynamic_kb_ready") and preprocess_state.get("dynamic_kb_path")
-                            else None
-                        ),
-                        genome_build=str(preprocess_state.get("build", "")) or None,
-                        interpretation_mode="dual",
-                        run_id=run_id,
-                        scope_regions=dict(preprocess_state.get("scope_regions") or {}),
-                        source_provenance={
-                            "vcf": form["vcf"],
-                            "idat": form["idat"],
-                            "manifest": form["manifest_file"],
-                        },
-                    )
-
-                    methylation_probe_preview = analysis_result.methylation_insights.get("probe_preview")
-                    variant_preview = _prepare_variant_preview_table(analysis_result.variants)
-                    methylation_preview = _prepare_methylation_preview_table(analysis_result.methylation)
-                    variant_rows = _serialize_table_rows(variant_preview)
-                    dynamic_knowledge_base_path_raw = getattr(
-                        analysis_result,
-                        "dynamic_knowledge_base_path",
-                        None,
-                    )
-                    dynamic_knowledge_base_path = (
-                        Path(dynamic_knowledge_base_path_raw)
-                        if dynamic_knowledge_base_path_raw
-                        else None
-                    )
-                    dynamic_payload = load_dynamic_knowledge_base(dynamic_knowledge_base_path)
-                    data_sources = _build_data_sources_payload(
-                        knowledge_base=analysis_result.knowledge_base,
-                        population_database=analysis_result.population_database,
-                        population_insights=analysis_result.population_insights,
-                        methylation_insights=analysis_result.methylation_insights,
-                        dynamic_payload=dynamic_payload,
-                        selected_source_keys=list(knowledge_sources_state.get("selected_sources", [])),
-                    )
-                    result = analysis_result.canonical_report
-                    canonical_report_path = RESULTS_DIR / "runs" / run_id / "report.json"
-                    canonical_report_path.parent.mkdir(parents=True, exist_ok=True)
-                    temporary_report_path = canonical_report_path.with_name(f".{canonical_report_path.name}.tmp")
-                    temporary_report_path.write_text(
-                        json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False, default=str),
-                        encoding="utf-8",
-                    )
-                    temporary_report_path.replace(canonical_report_path)
-                    finished_at = datetime.now(timezone.utc)
-                    with session_scope(app.config["NOPHIGENE_DATABASE_ENGINE"]) as db_session:
-                        db_session.add(
-                            Run(
-                                id=run_id,
-                                schema_version="3.0",
-                                status="succeeded",
-                                stage="analysis",
-                                progress_percent=100,
-                                genes=[str(preprocess_state.get("gene_name", DEFAULT_GENE_NAME)).upper()],
-                                context=dict(result.get("run", {}).get("sample_context") or {}),
-                                configuration={
-                                    "kind": "single_person_gene_analysis",
-                                    "analysis_scope": form["analysis_scope"],
-                                    "region": form["region"],
-                                    "scope_regions": dict(preprocess_state.get("scope_regions") or {}),
-                                    "canonical_report_path": str(canonical_report_path.resolve()),
-                                },
-                                started_at=finished_at,
-                                finished_at=finished_at,
-                            )
+                    gene_name = str(preprocess_state.get("gene_name", DEFAULT_GENE_NAME)).upper()
+                    genome_build = str(preprocess_state.get("build", "")) or "unknown"
+                    current_preview: dict[str, Any] | None = None
+                    preview_variants: pd.DataFrame | None = None
+                    if analysis_action in {"review_evidence", "run_with_evidence"}:
+                        current_preview, preview_variants = _literature_preview_from_form(
+                            form,
+                            gene=gene_name,
+                            genome_build=genome_build,
                         )
-                        db_session.flush()
-                        persist_canonical_report(db_session, result)
-                    session[SESSION_LATEST_STANDARD_RUN_KEY] = run_id
+                    if analysis_action == "review_evidence":
+                        assert current_preview is not None
+                        evidence_preview = current_preview
+                        preprocess_notice = (
+                            "Review the exact PubMed and Europe PMC disclosure below. "
+                            "No external literature request has been sent yet."
+                        )
+                    else:
+                        runtime_dynamic_kb_path: Path | None = None
+                        selected_run_source_keys: list[str] = []
+                        evidence_search_provenance: dict[str, Any] = {
+                            "status": "not_assessed",
+                            "sources": [],
+                            "payload_sha256": "",
+                        }
+                        if analysis_action == "run_with_evidence":
+                            assert current_preview is not None and preview_variants is not None
+                            supplied_digest = request.form.get("evidence_payload_sha256", "").strip()
+                            if supplied_digest != current_preview["payload_sha256"]:
+                                raise AnalysisError(
+                                    "The evidence disclosure preview is stale. Review the current payload again before searching."
+                                )
+                            missing_consents = [
+                                provider
+                                for provider in DEFAULT_LITERATURE_PROVIDERS
+                                if not request.form.get(f"consent_{provider}")
+                            ]
+                            if missing_consents:
+                                raise AnalysisError(
+                                    "Per-run literature-search consent is required for: "
+                                    + ", ".join(missing_consents)
+                                )
+                            output_dir = RESULTS_DIR / "runs" / run_id / "dynamic_knowledge_base"
+                            manifest_subset = pd.read_csv(_resolve_user_path(form["manifest_file"]))
+                            dynamic_payload = build_dynamic_knowledge_base(
+                                gene=gene_name,
+                                region=form["region"],
+                                genome_build=genome_build,
+                                variants=preview_variants,
+                                manifest_subset=manifest_subset,
+                                selected_workflows=["literature_dataset_discovery"],
+                                selected_sources=list(DEFAULT_LITERATURE_PROVIDERS),
+                                phenotype_terms=_sample_context_from_form(form).get("phenotype_terms", []),
+                                literature_rsids=current_preview["rsids"],
+                                consent_payload_sha256=supplied_digest,
+                                output_dir=output_dir,
+                                cache_dir=PROJECT_ROOT / ".research-cache" / "variant_knowledge",
+                            )
+                            runtime_dynamic_kb_path = Path(dynamic_payload["artifact_path"])
+                            selected_run_source_keys = list(DEFAULT_LITERATURE_PROVIDERS)
+                            evidence_search_provenance = {
+                                "status": "searched",
+                                "sources": selected_run_source_keys,
+                                "payload_sha256": supplied_digest,
+                            }
+
+                        analysis_result = run_analysis(
+                            vcf_path=str(_resolve_user_path(form["vcf"])),
+                            idat_base=str(_resolve_user_path(form["idat"])),
+                            output_path=str(_resolve_user_path(form["out"])),
+                            gene_name=gene_name,
+                            region=form["region"],
+                            analysis_scope=form["analysis_scope"],
+                            # Retain the legacy form value for compatibility, but
+                            # standard statistics never use population sidecars.
+                            popstats_source=None,
+                            manifest_filepath=(
+                                str(_resolve_user_path(form["manifest_file"])) if form["manifest_file"] else None
+                            ),
+                            overwrite_general_database=bool(form["overwrite_general_database"]),
+                            general_database_path=_general_analysis_database_path(),
+                            dynamic_knowledge_base_path=runtime_dynamic_kb_path,
+                            genome_build=genome_build,
+                            interpretation_mode="dual",
+                            sample_context=_sample_context_from_form(form),
+                            run_id=run_id,
+                            scope_regions=dict(preprocess_state.get("scope_regions") or {}),
+                            source_provenance={
+                                "vcf": form["vcf"],
+                                "idat": form["idat"],
+                                "manifest": form["manifest_file"],
+                                "evidence_search": evidence_search_provenance,
+                            },
+                        )
+
+                        methylation_probe_preview = analysis_result.methylation_insights.get("probe_preview")
+                        variant_preview = _prepare_variant_preview_table(analysis_result.variants)
+                        methylation_preview = _prepare_methylation_preview_table(analysis_result.methylation)
+                        variant_rows = _serialize_table_rows(variant_preview)
+                        dynamic_knowledge_base_path_raw = getattr(
+                            analysis_result,
+                            "dynamic_knowledge_base_path",
+                            None,
+                        )
+                        dynamic_knowledge_base_path = (
+                            Path(dynamic_knowledge_base_path_raw)
+                            if dynamic_knowledge_base_path_raw
+                            else None
+                        )
+                        dynamic_payload = load_dynamic_knowledge_base(dynamic_knowledge_base_path)
+                        data_sources = _build_data_sources_payload(
+                            knowledge_base=analysis_result.knowledge_base,
+                            population_database=analysis_result.population_database,
+                            population_insights=analysis_result.population_insights,
+                            methylation_insights=analysis_result.methylation_insights,
+                            dynamic_payload=dynamic_payload,
+                            selected_source_keys=selected_run_source_keys,
+                        )
+                        result = analysis_result.canonical_report
+                        canonical_report_path = RESULTS_DIR / "runs" / run_id / "report.json"
+                        canonical_report_path.parent.mkdir(parents=True, exist_ok=True)
+                        temporary_report_path = canonical_report_path.with_name(f".{canonical_report_path.name}.tmp")
+                        temporary_report_path.write_text(
+                            json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False, default=str),
+                            encoding="utf-8",
+                        )
+                        temporary_report_path.replace(canonical_report_path)
+                        finished_at = datetime.now(timezone.utc)
+                        with session_scope(app.config["NOPHIGENE_DATABASE_ENGINE"]) as db_session:
+                            db_session.add(
+                                Run(
+                                    id=run_id,
+                                    schema_version="3.0",
+                                    status="succeeded",
+                                    stage="analysis",
+                                    progress_percent=100,
+                                    genes=[gene_name],
+                                    context=dict(result.get("run", {}).get("sample_context") or {}),
+                                    configuration={
+                                        "kind": "single_person_gene_analysis",
+                                        "analysis_scope": form["analysis_scope"],
+                                        "region": form["region"],
+                                        "scope_regions": dict(preprocess_state.get("scope_regions") or {}),
+                                        "canonical_report_path": str(canonical_report_path.resolve()),
+                                        "evidence_search": evidence_search_provenance,
+                                    },
+                                    started_at=finished_at,
+                                    finished_at=finished_at,
+                                )
+                            )
+                            db_session.flush()
+                            persist_canonical_report(db_session, result)
+                        session[SESSION_LATEST_STANDARD_RUN_KEY] = run_id
                 except AnalysisError as exc:
                     analysis_error = str(exc)
+                    if analysis_action == "run_with_evidence" and current_preview is not None:
+                        evidence_preview = current_preview
+                except Exception:
+                    app.logger.exception(
+                        "Unexpected analysis failure for gene=%s run_id=%s",
+                        str(preprocess_state.get("gene_name", DEFAULT_GENE_NAME)).upper(),
+                        run_id,
+                    )
+                    analysis_error = (
+                        "NophiGene could not complete this run. Your inputs were preserved so you can retry. "
+                        f"Reference: {run_id}."
+                    )
 
     preprocess_result = _build_preprocess_result(preprocess_state)
     report_history = discover_report_history()
@@ -3742,6 +3884,7 @@ def index() -> str:
         "v2/index.html",
         form=form,
         error=analysis_error,
+        analysis_error=analysis_error,
         preprocess_error=preprocess_error,
         preprocess_notice=preprocess_notice,
         knowledge_sources_error=knowledge_sources_error,
@@ -3762,6 +3905,7 @@ def index() -> str:
         analysis_unlocked=analysis_unlocked,
         prediction_run_id=prediction_run_id,
         prediction_gene=prediction_gene,
+        evidence_preview=evidence_preview,
         result=result,
         initial_tab=task_initial,
         field_info=_build_field_info(

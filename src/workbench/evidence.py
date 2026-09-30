@@ -13,7 +13,7 @@ CORE_SOURCE_KEYS = frozenset(
         "gnomad", "clinvar", "gwas_catalog", "gtex", "opentargets", "encode", "screen",
         "jaspar", "unibind", "string", "reactome", "intact", "ensembl_interactions",
         "pubmed", "pmc", "clingen", "cpic", "pharmgkb", "ema", "fda_pgx", "civic",
-        "clinicaltrials", "rcsb_pdb", "alphafold_db",
+        "clinicaltrials", "europe_pmc", "rcsb_pdb", "alphafold_db",
     }
 )
 
@@ -45,6 +45,7 @@ CORE_SOURCE_METADATA: dict[str, dict[str, str]] = {
     "opentargets": {"name": "Open Targets", "lane": "disease"},
     "clinicaltrials": {"name": "ClinicalTrials.gov", "lane": "literature"},
     "pubmed": {"name": "PubMed", "lane": "literature"},
+    "europe_pmc": {"name": "Europe PMC", "lane": "literature"},
     "pmc": {"name": "PubMed Central", "lane": "literature"},
     "rcsb_pdb": {"name": "RCSB PDB", "lane": "structure"},
     "alphafold_db": {"name": "AlphaFold DB", "lane": "structure"},
@@ -558,7 +559,7 @@ def source_coverage(statuses: Iterable[dict[str, Any]]) -> dict[str, Any]:
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for status in statuses:
         state = _clean(status.get("status") or "not_assessed").casefold()
-        if state in {"ok", "imported", "assessed", "empty"}:
+        if state in {"ok", "partial", "imported", "assessed", "empty"}:
             grouped["assessed"].append(dict(status))
         elif state in {"failed", "error", "timeout"}:
             grouped["failed"].append(dict(status))

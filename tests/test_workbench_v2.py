@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pandas as pd
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import NullPool
 
+import src.workbench.database as database
 from src.analysis import load_gene_interpretation_database
 from src.workbench.audit import append_audit_event, verify_audit_chain
 from src.workbench.artifacts import ArtifactStore
@@ -53,6 +57,24 @@ def test_report_schema_separates_six_sections_and_limits_primary_tables() -> Non
     assert len(report["sections"]["objective_data"]["all_variants"]) == 26
     assert report["summary"]["qc"]["variant_pass_count"] == 25
     assert "phenotype_prediction" not in str(report)
+
+
+def test_complete_sample_context_clears_applicability_warning_fields() -> None:
+    sample_context = {
+        "tissue": "whole blood",
+        "platform": "Illumina MethylationEPIC v1.0",
+        "normalization": "noob",
+        "ancestry": "European",
+        "phenotype": "asthma",
+        "phenotype_terms": ["asthma"],
+    }
+
+    report = build_canonical_report(
+        {"gene": "DRD4", "sample_context": sample_context, "variants": [], "methylation": []}
+    )
+
+    assert report["run"]["sample_context"] == sample_context
+    assert report["summary"]["missing_context"] == []
 
 
 def test_medical_gate_keeps_exploratory_records_in_literature() -> None:
@@ -582,14 +604,41 @@ def test_production_database_fails_closed_without_key(monkeypatch, tmp_path: Pat
         raise AssertionError("Production database accepted a plaintext configuration")
 
 
+def test_encrypted_database_uses_thread_safe_connection_lifecycle(monkeypatch, tmp_path: Path) -> None:
+    database_path = tmp_path / "encrypted-shape.db"
+    monkeypatch.setattr(
+        database,
+        "_sqlcipher_creator",
+        lambda path, _key_file: lambda: sqlite3.connect(path),
+    )
+
+    engine = database.create_database_engine(
+        database_path=database_path,
+        key_file=tmp_path / "test.key",
+    )
+    assert isinstance(engine.pool, NullPool)
+
+    def query_database(_index: int) -> int:
+        with engine.connect() as connection:
+            return int(connection.exec_driver_sql("SELECT 1").scalar_one())
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        assert list(executor.map(query_database, range(32))) == [1] * 32
+    engine.dispose()
+
+
 def test_html_has_accessible_seven_result_tabs_and_run_details() -> None:
-    report = build_canonical_report({"gene": "DRD4", "variants": [], "methylation": []})
+    report = build_canonical_report(
+        {"gene": "DRD4", "variants": [], "methylation": [], "warnings": ["Interval notice"]}
+    )
     rendered = render_evidence_first_html(report)
     assert rendered.count('role="tab"') == 7
     assert "Objective Data" in rendered
     assert "Scientific Literature" in rendered
     assert "Medical Information" in rendered
     assert "Run Details" in rendered
+    assert "Run notices" in rendered
+    assert "Interval notice" in rendered
     assert "Predictive Theses" not in rendered
     for forbidden in ("reference sample", "cohort comparison", "p-value", "FDR", "≥30"):
         assert forbidden.casefold() not in rendered.casefold()
@@ -715,6 +764,7 @@ def test_canonical_report_ignores_reference_comparisons_and_builds_single_person
     assert sum(row["count"] for row in methylation_stats["beta_histogram"]) == 4
     assert methylation_stats["extremes"]["highest"][0]["probe_id"] == "cg4"
     assert methylation_stats["extremes"]["lowest"][0]["probe_id"] == "cg1"
+    assert all("columns" in row for row in methylation_stats["annotation_coverage"])
     assert "must-be-ignored" not in json.dumps(statistics)
     assert not {"raw_p", "q_value", "percentile"} & statistics["records"][0].keys()
 

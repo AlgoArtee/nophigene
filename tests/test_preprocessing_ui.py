@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import io
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
 
-from src.analysis import load_gene_interpretation_database, load_gene_population_database
-from src.webapp import _build_data_sources_payload, _classify_functional_family, app
+from src.analysis import AnalysisError, load_gene_interpretation_database, load_gene_population_database
+from src.webapp import (
+    _build_data_sources_payload,
+    _classify_functional_family,
+    _sample_context_from_form,
+    app,
+)
 
 
 def _stub_common_discovery(monkeypatch) -> None:
@@ -897,7 +903,268 @@ def test_v2_navigation_replaces_monolithic_workspace(monkeypatch) -> None:
     assert 'data-model-step' in page
     assert "Source-native annotations" in page
     assert "Review exact transfer" in page
+    assert "Sample context" in page
+    assert 'name="tissue"' in page
+    assert 'name="platform"' in page
+    assert 'name="normalization"' in page
+    assert 'name="ancestry"' in page
+    assert 'name="phenotype"' in page
     assert "AlphaGenome API credential" in page
     assert 'data-alphagenome-credential-settings' in page
     assert "App Structure" not in page
     assert "Predictive Theses" not in page
+
+
+def test_run_form_sample_context_is_normalized_for_reporting_and_gating() -> None:
+    context = _sample_context_from_form(
+        {
+            "tissue": " whole blood ",
+            "platform": "Illumina MethylationEPIC v1.0",
+            "normalization": "noob",
+            "ancestry": "European",
+            "phenotype": "asthma; treatment response, asthma",
+        }
+    )
+
+    assert context == {
+        "tissue": "whole blood",
+        "platform": "Illumina MethylationEPIC v1.0",
+        "normalization": "noob",
+        "ancestry": "European",
+        "phenotype": "asthma, treatment response",
+        "phenotype_terms": ["asthma", "treatment response"],
+    }
+
+
+def test_literature_review_is_local_and_discloses_exact_gene_phenotype_and_rsids(monkeypatch) -> None:
+    _stub_common_discovery(monkeypatch)
+    monkeypatch.setattr(
+        "src.webapp.load_variants",
+        lambda *_args, **_kwargs: pd.DataFrame(
+            [{"CHROM": "1", "POS": 153746900, "REF": "A", "ALT": "G", "ID": "rs123"}]
+        ),
+    )
+    monkeypatch.setattr(
+        "src.webapp.build_dynamic_knowledge_base",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("review must not contact providers")),
+    )
+    monkeypatch.setattr(
+        "src.webapp.run_analysis",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("review must not run analysis")),
+    )
+    client = app.test_client()
+    with client.session_transaction() as session_state:
+        session_state["preprocess_state"] = {
+            "gene_name": "SLC27A3",
+            "region": "1:153745830-153752633",
+            "analysis_scope": "promoter_plus_gene",
+            "scope_regions": {"promoter_plus_gene": "1:153745830-153752633"},
+            "filtered_manifest": "src/gene_data/SLC27A3_epigenetics_hg19.csv",
+            "manifest_ready": True,
+            "analysis_ready": True,
+            "build": "hg19",
+        }
+
+    response = client.post(
+        "/",
+        data={
+            "workflow": "analysis",
+            "analysis_action": "review_evidence",
+            "vcf": "data/sample.vcf",
+            "idat": "data/sample",
+            "manifest_file": "src/gene_data/SLC27A3_epigenetics_hg19.csv",
+            "region": "1:153745830-153752633",
+            "analysis_scope": "promoter_plus_gene",
+            "out": "results/slc27a3_report.html",
+            "phenotype": "asthma",
+        },
+    )
+    page = response.get_data(as_text=True)
+    assert response.status_code == 200
+    assert "No request sent yet" in page
+    assert "SLC27A3" in page
+    assert "solute carrier family 27 member 3" in page
+    assert "asthma" in page
+    assert "rs123" in page
+    assert "consent_pubmed" in page
+    assert "consent_europe_pmc" in page
+    assert "Payload SHA-256" in page
+
+
+def test_consented_literature_run_builds_and_attaches_dynamic_evidence(monkeypatch, tmp_path: Path) -> None:
+    _stub_common_discovery(monkeypatch)
+    variants = pd.DataFrame(
+        [{"CHROM": "1", "POS": 153746900, "REF": "A", "ALT": "G", "ID": "rs123"}]
+    )
+    monkeypatch.setattr("src.webapp.load_variants", lambda *_args, **_kwargs: variants)
+    manifest_path = tmp_path / "slc27a3_manifest.csv"
+    manifest_path.write_text("IlmnID,CHR,MAPINFO\ncg1,1,153746900\n", encoding="utf-8")
+    captured_build: dict[str, object] = {}
+    captured_run: dict[str, object] = {}
+    artifact = tmp_path / "variant_kb.json"
+
+    def fake_build(**kwargs: object) -> dict[str, str]:
+        captured_build.update(kwargs)
+        return {"artifact_path": str(artifact)}
+
+    def fake_run(**kwargs: object) -> None:
+        captured_run.update(kwargs)
+        raise AnalysisError("Intentional stop after evidence attachment.")
+
+    monkeypatch.setattr("src.webapp.build_dynamic_knowledge_base", fake_build)
+    monkeypatch.setattr("src.webapp.run_analysis", fake_run)
+    client = app.test_client()
+    with client.session_transaction() as session_state:
+        session_state["preprocess_state"] = {
+            "gene_name": "SLC27A3",
+            "region": "1:153745830-153752633",
+            "analysis_scope": "promoter_plus_gene",
+            "scope_regions": {"promoter_plus_gene": "1:153745830-153752633"},
+            "filtered_manifest": str(manifest_path),
+            "manifest_ready": True,
+            "analysis_ready": True,
+            "build": "hg19",
+        }
+    base_form = {
+        "workflow": "analysis",
+        "vcf": "data/sample.vcf",
+        "idat": "data/sample",
+        "manifest_file": str(manifest_path),
+        "region": "1:153745830-153752633",
+        "analysis_scope": "promoter_plus_gene",
+        "out": "results/slc27a3_report.html",
+        "phenotype": "asthma",
+    }
+    review = client.post("/", data={**base_form, "analysis_action": "review_evidence"})
+    digest_match = re.search(r'name="evidence_payload_sha256" value="([a-f0-9]{64})"', review.get_data(as_text=True))
+    assert digest_match is not None
+
+    response = client.post(
+        "/",
+        data={
+            **base_form,
+            "analysis_action": "run_with_evidence",
+            "evidence_payload_sha256": digest_match.group(1),
+            "consent_pubmed": "1",
+            "consent_europe_pmc": "1",
+        },
+    )
+    assert "Intentional stop after evidence attachment." in response.get_data(as_text=True)
+    assert captured_build["selected_sources"] == ["pubmed", "europe_pmc"]
+    assert captured_build["phenotype_terms"] == ["asthma"]
+    assert captured_build["literature_rsids"] == ["rs123"]
+    assert captured_build["consent_payload_sha256"] == digest_match.group(1)
+    assert captured_run["dynamic_knowledge_base_path"] == artifact
+
+
+def test_analysis_submission_passes_run_form_sample_context(monkeypatch) -> None:
+    _stub_common_discovery(monkeypatch)
+    captured: dict[str, object] = {}
+
+    def fake_run_analysis(**kwargs: object) -> None:
+        captured.update(kwargs)
+        raise AnalysisError("Intentional test stop after capturing the analysis request.")
+
+    monkeypatch.setattr("src.webapp.run_analysis", fake_run_analysis)
+    client = app.test_client()
+    with client.session_transaction() as session_state:
+        session_state["preprocess_state"] = {
+            "gene_name": "DRD4",
+            "region": "11:636269-640706",
+            "analysis_scope": "promoter_plus_gene",
+            "scope_regions": {"promoter_plus_gene": "11:636269-640706"},
+            "filtered_manifest": "src/gene_data/DRD4_epigenetics_hg19.csv",
+            "manifest_ready": True,
+            "analysis_ready": True,
+            "build": "hg19",
+        }
+
+    response = client.post(
+        "/",
+        data={
+            "workflow": "analysis",
+            "vcf": "data/sample.vcf",
+            "idat": "data/sample",
+            "manifest_file": "src/gene_data/DRD4_epigenetics_hg19.csv",
+            "region": "11:636269-640706",
+            "analysis_scope": "promoter_plus_gene",
+            "out": "results/drd4_report.html",
+            "tissue": "whole blood",
+            "platform": "Illumina MethylationEPIC v1.0",
+            "normalization": "noob",
+            "ancestry": "European",
+            "phenotype": "asthma, treatment response",
+        },
+    )
+
+    assert response.status_code == 200
+    assert "Intentional test stop after capturing the analysis request." in response.get_data(as_text=True)
+    assert captured["sample_context"] == {
+        "tissue": "whole blood",
+        "platform": "Illumina MethylationEPIC v1.0",
+        "normalization": "noob",
+        "ancestry": "European",
+        "phenotype": "asthma, treatment response",
+        "phenotype_terms": ["asthma", "treatment response"],
+    }
+
+
+def test_unexpected_analysis_failure_returns_retryable_run_page(monkeypatch) -> None:
+    _stub_common_discovery(monkeypatch)
+    monkeypatch.setattr(
+        "src.webapp.run_analysis",
+        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("sensitive internal detail")),
+    )
+    monkeypatch.setattr(
+        "src.webapp.uuid.uuid4",
+        lambda: SimpleNamespace(hex="run-reference-123"),
+    )
+    client = app.test_client()
+    with client.session_transaction() as session_state:
+        session_state["preprocess_state"] = {
+            "gene_name": "SLC27A3",
+            "region": "1:153745830-153752633",
+            "analysis_scope": "promoter_plus_gene",
+            "scope_regions": {"promoter_plus_gene": "1:153745830-153752633"},
+            "filtered_manifest": "src/gene_data/SLC27A3_epigenetics_hg19.csv",
+            "manifest_ready": True,
+            "analysis_ready": True,
+            "build": "hg19",
+        }
+
+    response = client.post(
+        "/",
+        data={
+            "workflow": "analysis",
+            "vcf": "data/sample.vcf",
+            "idat": "data/sample",
+            "manifest_file": "src/gene_data/SLC27A3_epigenetics_hg19.csv",
+            "region": "1:153745830-153752633",
+            "analysis_scope": "promoter_plus_gene",
+            "out": "results/slc27a3_report.html",
+        },
+    )
+    page = response.get_data(as_text=True)
+
+    assert response.status_code == 200
+    assert "NophiGene could not complete this run" in page
+    assert "Reference: run-reference-123" in page
+    assert "sensitive internal detail" not in page
+    assert "Run evidence-first analysis" in page
+
+
+def test_result_table_renders_rows_with_missing_columns() -> None:
+    template = app.jinja_env.from_string(
+        "{% from 'v2/_results.html' import render_table %}{{ render_table(rows) }}"
+    )
+
+    rendered = template.render(
+        rows=[
+            {"annotation": "gene_name", "columns": ["UCSC_RefGene_Name"]},
+            {"annotation": "transcription_factor_binding"},
+        ]
+    )
+
+    assert "gene_name" in rendered
+    assert "transcription_factor_binding" in rendered
+    assert "Undefined" not in rendered

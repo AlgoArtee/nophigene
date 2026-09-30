@@ -15,6 +15,7 @@ from xml.etree import ElementTree
 
 from .client import KnowledgeRequestError, RequestClient
 from .credentials import ResolvedCredential
+from .literature import LITERATURE_PROVIDER_LIMIT, literature_query_plan
 from .models import KnowledgeQuery, SourceResult, SourceSpec
 
 
@@ -31,10 +32,87 @@ def _first_rsid(query: KnowledgeQuery) -> str:
 
 
 def _literature_query(query: KnowledgeQuery) -> str:
-    rsid = _first_rsid(query)
-    if rsid:
-        return f"{query.gene} {rsid}"
+    # Compatibility fallback for non-primary literature connectors. PubMed and
+    # Europe PMC use the deterministic multi-branch plan below.
     return query.gene
+
+
+def _xml_text(element: ElementTree.Element | None) -> str:
+    if element is None:
+        return ""
+    return " ".join("".join(element.itertext()).split())
+
+
+def _literature_aliases(record: dict[str, Any]) -> set[str]:
+    aliases: set[str] = set()
+    for field in ("pmid", "pmcid", "doi"):
+        value = _clean_cell(record.get(field)).casefold()
+        if value:
+            aliases.add(f"{field}:{value}")
+    title = re.sub(r"[^a-z0-9]+", " ", _clean_cell(record.get("title") or record.get("label")).casefold()).strip()
+    if title:
+        aliases.add(f"title:{title}")
+    return aliases
+
+
+def _unique_values(values: list[Any]) -> list[Any]:
+    output: list[Any] = []
+    for value in values:
+        if value not in output:
+            output.append(value)
+    return output
+
+
+def _merge_literature_records(records: list[dict[str, Any]], *, limit: int = LITERATURE_PROVIDER_LIMIT) -> list[dict[str, Any]]:
+    groups: list[dict[str, Any] | None] = []
+    alias_to_group: dict[str, int] = {}
+    for raw in records:
+        record = dict(raw)
+        aliases = _literature_aliases(record)
+        if not aliases:
+            continue
+        matches = sorted({alias_to_group[item] for item in aliases if item in alias_to_group})
+        if not matches:
+            index = len(groups)
+            record["query_contexts"] = list(record.get("query_contexts") or [])
+            groups.append(record)
+        else:
+            index = matches[0]
+            target = groups[index]
+            assert target is not None
+            for duplicate_index in matches[1:]:
+                duplicate = groups[duplicate_index]
+                if duplicate is None:
+                    continue
+                for field in ("query_contexts", "matched_phenotypes", "matched_rsids", "authors", "publication_types"):
+                    target[field] = _unique_values([*(target.get(field) or []), *(duplicate.get(field) or [])])
+                for field in ("abstract", "summary", "finding"):
+                    if len(_clean_cell(duplicate.get(field))) > len(_clean_cell(target.get(field))):
+                        target[field] = duplicate[field]
+                groups[duplicate_index] = None
+            for field in ("query_contexts", "matched_phenotypes", "matched_rsids", "authors", "publication_types"):
+                target[field] = _unique_values([*(target.get(field) or []), *(record.get(field) or [])])
+            for field in (
+                "title", "label", "abstract", "summary", "finding", "doi", "pmid", "pmcid", "url",
+                "journal", "publication_year", "published_date", "publication_type", "phenotype", "variant",
+            ):
+                if not target.get(field) and record.get(field):
+                    target[field] = record[field]
+            target["context_matched"] = bool(target.get("context_matched") or record.get("context_matched"))
+        target = groups[index]
+        assert target is not None
+        for alias in aliases | _literature_aliases(target):
+            alias_to_group[alias] = index
+    merged = [record for record in groups if record is not None]
+    merged.sort(
+        key=lambda item: (
+            not bool(item.get("matched_phenotypes")),
+            not bool(item.get("abstract")),
+            -int(item.get("publication_year") or 0),
+            _clean_cell(item.get("title")).casefold(),
+        )
+    )
+    return merged[:limit]
 
 
 NCBI_EUTILS_BASE_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
@@ -232,6 +310,8 @@ class NcbiEutilsConnector(BaseConnector):
     def query(self, context: KnowledgeQuery) -> SourceResult:
         started = time.monotonic()
         db = self.DB_BY_KIND.get(self.spec.connector_kind, "pubmed")
+        if self.spec.connector_kind == "pubmed":
+            return self._query_pubmed_literature(context, started=started)
         term = self._term(context)
         records: list[dict[str, Any]] = []
         urls: list[str] = []
@@ -282,6 +362,198 @@ class NcbiEutilsConnector(BaseConnector):
             )
         except KnowledgeRequestError as exc:
             return _request_failure_result(self.spec, exc, queried_urls=urls, started=started)
+
+    def _query_pubmed_literature(self, context: KnowledgeQuery, *, started: float) -> SourceResult:
+        records: list[dict[str, Any]] = []
+        urls: list[str] = []
+        warnings: list[str] = []
+        errors: list[str] = []
+        branch_statuses: list[dict[str, Any]] = []
+        truncated = False
+        successful = 0
+        for branch in literature_query_plan(context, "pubmed"):
+            branch_context = {
+                "branch": branch["key"],
+                "purpose": branch["purpose"],
+                "query": branch["query"],
+                "sort": branch["sort"],
+                "limit": branch["limit"],
+            }
+            try:
+                search_url = f"{NCBI_EUTILS_BASE_URL}/esearch.fcgi"
+                search = self.client.get_json(
+                    search_url,
+                    params=_ncbi_request_params(
+                        {
+                            "db": "pubmed",
+                            "term": branch["query"],
+                            "retmode": "json",
+                            "retmax": branch["limit"],
+                            "sort": "pub date" if branch["sort"] == "date" else "relevance",
+                        }
+                    ),
+                    rate_limit_per_second=self.spec.rate_limit_per_second,
+                )
+                urls.append(search_url)
+                search_result = search.get("esearchresult", {}) if isinstance(search, dict) else {}
+                ids = [str(value) for value in search_result.get("idlist", [])[: branch["limit"]]]
+                try:
+                    available_count = int(search_result.get("count") or len(ids))
+                except (TypeError, ValueError):
+                    available_count = len(ids)
+                branch_truncated = available_count > len(ids)
+                truncated = truncated or branch_truncated
+                branch_context.update(
+                    status="ok",
+                    available_count=available_count,
+                    returned_id_count=len(ids),
+                    truncated=branch_truncated,
+                )
+                successful += 1
+                if ids:
+                    fetch_url = f"{NCBI_EUTILS_BASE_URL}/efetch.fcgi"
+                    xml_text = self.client.get_text(
+                        fetch_url,
+                        params=_ncbi_request_params(
+                            {"db": "pubmed", "id": ",".join(ids), "retmode": "xml"}
+                        ),
+                        rate_limit_per_second=self.spec.rate_limit_per_second,
+                    )
+                    urls.append(fetch_url)
+                    records.extend(self._pubmed_records(xml_text, context, branch_context))
+            except (KnowledgeRequestError, ElementTree.ParseError) as exc:
+                message = f"PubMed branch {branch['key']} failed: {exc}"
+                errors.append(message)
+                warnings.append(message)
+                branch_context.update(status="failed", error=str(exc))
+            branch_statuses.append(branch_context)
+        deduped = _merge_literature_records(records)
+        if len(records) > len(deduped) and len(deduped) >= LITERATURE_PROVIDER_LIMIT:
+            truncated = True
+        if not successful:
+            return SourceResult(
+                source_key=self.spec.key,
+                status="failed",
+                message="All PubMed literature query branches failed.",
+                records=[],
+                warnings=warnings,
+                errors=errors,
+                queried_urls=urls,
+                elapsed_ms=_elapsed_ms(started),
+                query_contexts=branch_statuses,
+                truncated=truncated,
+            )
+        status = "partial" if errors else "ok"
+        message = f"Queried {successful} PubMed branch(es); {len(deduped)} unique publication(s) returned."
+        if truncated:
+            message += " Results were bounded by the configured retrieval limits."
+        return SourceResult(
+            source_key=self.spec.key,
+            status=status,
+            message=message,
+            records=deduped,
+            warnings=warnings,
+            errors=errors,
+            queried_urls=urls,
+            elapsed_ms=_elapsed_ms(started),
+            query_contexts=branch_statuses,
+            truncated=truncated,
+        )
+
+    def _pubmed_records(
+        self,
+        xml_text: str,
+        context: KnowledgeQuery,
+        branch_context: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        root = ElementTree.fromstring(xml_text)
+        records: list[dict[str, Any]] = []
+        for article_node in root.findall(".//PubmedArticle"):
+            citation = article_node.find("MedlineCitation")
+            article = citation.find("Article") if citation is not None else None
+            if citation is None or article is None:
+                continue
+            pmid = _xml_text(citation.find("PMID"))
+            title = _xml_text(article.find("ArticleTitle"))
+            abstract_parts: list[str] = []
+            for abstract_node in article.findall("Abstract/AbstractText"):
+                text = _xml_text(abstract_node)
+                label = str(abstract_node.attrib.get("Label") or "").strip()
+                if text:
+                    abstract_parts.append(f"{label}: {text}" if label else text)
+            abstract = " ".join(abstract_parts)
+            publication_types = [
+                value
+                for value in (_xml_text(node) for node in article.findall("PublicationTypeList/PublicationType"))
+                if value
+            ]
+            authors: list[str] = []
+            for author in article.findall("AuthorList/Author"):
+                collective = _xml_text(author.find("CollectiveName"))
+                personal = " ".join(
+                    value
+                    for value in (_xml_text(author.find("ForeName")), _xml_text(author.find("LastName")))
+                    if value
+                )
+                if collective or personal:
+                    authors.append(collective or personal)
+            journal = _xml_text(article.find("Journal/Title"))
+            pub_date = article.find("Journal/JournalIssue/PubDate")
+            year_text = _xml_text(pub_date.find("Year")) if pub_date is not None else ""
+            if not year_text and pub_date is not None:
+                match = re.search(r"\b(?:19|20)\d{2}\b", _xml_text(pub_date))
+                year_text = match.group(0) if match else ""
+            article_date = article.find("ArticleDate")
+            published_date = "-".join(
+                value
+                for value in (
+                    _xml_text(article_date.find("Year")) if article_date is not None else year_text,
+                    _xml_text(article_date.find("Month")) if article_date is not None else "",
+                    _xml_text(article_date.find("Day")) if article_date is not None else "",
+                )
+                if value
+            )
+            identifiers = {
+                str(node.attrib.get("IdType") or "").casefold(): _xml_text(node)
+                for node in article_node.findall("PubmedData/ArticleIdList/ArticleId")
+                if _xml_text(node)
+            }
+            combined = " ".join((title, abstract))
+            matched_phenotypes = [
+                term for term in context.phenotype_terms if term.casefold() in combined.casefold()
+            ]
+            matched_rsids = [rsid for rsid in context.rsids if re.search(rf"\b{re.escape(rsid)}\b", combined, re.I)]
+            record = {
+                "category": "literature",
+                "source": self.spec.name,
+                "source_key": self.spec.key,
+                "source_id": pmid,
+                "pmid": pmid,
+                "pmcid": identifiers.get("pmc", ""),
+                "doi": identifiers.get("doi", ""),
+                "title": title,
+                "label": title or f"PubMed {pmid}",
+                "abstract": abstract,
+                "summary": abstract,
+                "finding": abstract,
+                "authors": authors,
+                "journal": journal,
+                "publication_year": int(year_text) if year_text.isdigit() else None,
+                "published_date": published_date,
+                "publication_types": publication_types,
+                "publication_type": "; ".join(publication_types),
+                "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else "",
+                "gene": context.gene,
+                "phenotype": matched_phenotypes[0] if matched_phenotypes else "",
+                "phenotypes": matched_phenotypes,
+                "matched_phenotypes": matched_phenotypes,
+                "matched_rsids": matched_rsids,
+                "variant": matched_rsids[0] if len(matched_rsids) == 1 else "",
+                "query_contexts": [dict(branch_context)],
+                "context_matched": bool(matched_phenotypes),
+            }
+            records.append({key: value for key, value in record.items() if value not in ("", [], {}, None)})
+        return records
 
     def _dbsnp_record(
         self,
@@ -2586,27 +2858,13 @@ class LiteratureSearchConnector(BaseConnector):
     def query(self, context: KnowledgeQuery) -> SourceResult:
         started = time.monotonic()
         kind = self.spec.connector_kind
+        if kind == "europe_pmc":
+            return self._query_europe_pmc(context, started=started)
         term = _literature_query(context)
         urls: list[str] = []
         records: list[dict[str, Any]] = []
         try:
-            if kind == "europe_pmc":
-                url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
-                payload = self.client.get_json(url, params={"query": term, "format": "json", "pageSize": 5})
-                urls.append(url)
-                for item in payload.get("resultList", {}).get("result", [])[:5]:
-                    records.append(
-                        {
-                            "category": "literature",
-                            "source": self.spec.name,
-                            "label": str(item.get("title") or item.get("id") or term),
-                            "summary": str(item.get("abstractText") or item.get("journalTitle") or ""),
-                            "source_id": item.get("id"),
-                            "url": str(item.get("fullTextUrlList", {}).get("fullTextUrl", [{}])[0].get("url") or f"https://europepmc.org/article/{item.get('source', 'MED')}/{item.get('id', '')}"),
-                            "variant": _first_rsid(context),
-                        }
-                    )
-            elif kind == "openalex":
+            if kind == "openalex":
                 url = "https://api.openalex.org/works"
                 payload = self.client.get_json(url, params={"search": term, "per-page": 5})
                 urls.append(url)
@@ -2670,6 +2928,169 @@ class LiteratureSearchConnector(BaseConnector):
             return SourceResult(self.spec.key, "ok", f"Queried {self.spec.name}; {len(records)} record(s).", records, queried_urls=urls, elapsed_ms=_elapsed_ms(started))
         except KnowledgeRequestError as exc:
             return SourceResult(self.spec.key, "failed", str(exc), errors=[str(exc)], queried_urls=urls, elapsed_ms=_elapsed_ms(started))
+
+    def _query_europe_pmc(self, context: KnowledgeQuery, *, started: float) -> SourceResult:
+        url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+        records: list[dict[str, Any]] = []
+        urls: list[str] = []
+        warnings: list[str] = []
+        errors: list[str] = []
+        branch_statuses: list[dict[str, Any]] = []
+        truncated = False
+        successful = 0
+        for branch in literature_query_plan(context, "europe_pmc"):
+            actual_query = branch["query"] + (" sort_date:y" if branch["sort"] == "date" else "")
+            branch_context = {
+                "branch": branch["key"],
+                "purpose": branch["purpose"],
+                "query": actual_query,
+                "sort": branch["sort"],
+                "limit": branch["limit"],
+            }
+            try:
+                payload = self.client.get_json(
+                    url,
+                    params={
+                        "query": actual_query,
+                        "format": "json",
+                        "resultType": "core",
+                        "pageSize": branch["limit"],
+                    },
+                    rate_limit_per_second=self.spec.rate_limit_per_second,
+                )
+                urls.append(url)
+                results = (
+                    payload.get("resultList", {}).get("result", [])
+                    if isinstance(payload, dict)
+                    else []
+                )
+                results = results[: branch["limit"]]
+                try:
+                    available_count = int(payload.get("hitCount") or len(results))
+                except (TypeError, ValueError):
+                    available_count = len(results)
+                branch_truncated = available_count > len(results)
+                truncated = truncated or branch_truncated
+                branch_context.update(
+                    status="ok",
+                    available_count=available_count,
+                    returned_record_count=len(results),
+                    truncated=branch_truncated,
+                )
+                successful += 1
+                for item in results:
+                    if isinstance(item, dict):
+                        records.append(self._europe_pmc_record(item, context, branch_context))
+            except KnowledgeRequestError as exc:
+                message = f"Europe PMC branch {branch['key']} failed: {exc}"
+                errors.append(message)
+                warnings.append(message)
+                branch_context.update(status="failed", error=str(exc))
+            branch_statuses.append(branch_context)
+        deduped = _merge_literature_records(records)
+        if len(records) > len(deduped) and len(deduped) >= LITERATURE_PROVIDER_LIMIT:
+            truncated = True
+        if not successful:
+            return SourceResult(
+                self.spec.key,
+                "failed",
+                "All Europe PMC literature query branches failed.",
+                warnings=warnings,
+                errors=errors,
+                queried_urls=urls,
+                elapsed_ms=_elapsed_ms(started),
+                query_contexts=branch_statuses,
+                truncated=truncated,
+            )
+        status = "partial" if errors else "ok"
+        message = f"Queried {successful} Europe PMC branch(es); {len(deduped)} unique publication(s) returned."
+        if truncated:
+            message += " Results were bounded by the configured retrieval limits."
+        return SourceResult(
+            self.spec.key,
+            status,
+            message,
+            deduped,
+            warnings=warnings,
+            errors=errors,
+            queried_urls=urls,
+            elapsed_ms=_elapsed_ms(started),
+            query_contexts=branch_statuses,
+            truncated=truncated,
+        )
+
+    def _europe_pmc_record(
+        self,
+        item: dict[str, Any],
+        context: KnowledgeQuery,
+        branch_context: dict[str, Any],
+    ) -> dict[str, Any]:
+        title = _clean_cell(item.get("title"))
+        abstract = _clean_cell(item.get("abstractText"))
+        combined = " ".join((title, abstract))
+        matched_phenotypes = [
+            term for term in context.phenotype_terms if term.casefold() in combined.casefold()
+        ]
+        matched_rsids = [rsid for rsid in context.rsids if re.search(rf"\b{re.escape(rsid)}\b", combined, re.I)]
+        pmid = _clean_cell(item.get("pmid") or (item.get("id") if item.get("source") == "MED" else ""))
+        pmcid = _clean_cell(item.get("pmcid"))
+        doi = _clean_cell(item.get("doi"))
+        publication_types = item.get("pubTypeList", {}).get("pubType", []) if isinstance(item.get("pubTypeList"), dict) else []
+        if isinstance(publication_types, str):
+            publication_types = [publication_types]
+        authors = []
+        author_list = item.get("authorList", {}).get("author", []) if isinstance(item.get("authorList"), dict) else []
+        for author in author_list if isinstance(author_list, list) else []:
+            if isinstance(author, dict):
+                name = " ".join(
+                    value
+                    for value in (_clean_cell(author.get("firstName")), _clean_cell(author.get("lastName")))
+                    if value
+                )
+                if name:
+                    authors.append(name)
+        if not authors and item.get("authorString"):
+            authors = [_clean_cell(item.get("authorString"))]
+        source_id = _clean_cell(item.get("id") or pmid or pmcid or doi)
+        if pmid:
+            record_url = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/"
+        elif pmcid:
+            record_url = f"https://europepmc.org/article/PMC/{pmcid}"
+        elif doi:
+            record_url = f"https://doi.org/{doi}"
+        else:
+            record_url = f"https://europepmc.org/article/{item.get('source', 'MED')}/{source_id}"
+        year = _clean_cell(item.get("pubYear"))
+        record = {
+            "category": "literature",
+            "source": self.spec.name,
+            "source_key": self.spec.key,
+            "source_id": source_id,
+            "pmid": pmid,
+            "pmcid": pmcid,
+            "doi": doi,
+            "title": title,
+            "label": title or source_id,
+            "abstract": abstract,
+            "summary": abstract,
+            "finding": abstract,
+            "authors": authors,
+            "journal": _clean_cell(item.get("journalTitle")),
+            "publication_year": int(year) if year.isdigit() else None,
+            "published_date": _clean_cell(item.get("firstPublicationDate") or item.get("firstIndexDate")),
+            "publication_types": publication_types,
+            "publication_type": "; ".join(_clean_cell(value) for value in publication_types if _clean_cell(value)),
+            "url": record_url,
+            "gene": context.gene,
+            "phenotype": matched_phenotypes[0] if matched_phenotypes else "",
+            "phenotypes": matched_phenotypes,
+            "matched_phenotypes": matched_phenotypes,
+            "matched_rsids": matched_rsids,
+            "variant": matched_rsids[0] if len(matched_rsids) == 1 else "",
+            "query_contexts": [dict(branch_context)],
+            "context_matched": bool(matched_phenotypes),
+        }
+        return {key: value for key, value in record.items() if value not in ("", [], {}, None)}
 
 
 class GwasCatalogConnector(BaseConnector):
